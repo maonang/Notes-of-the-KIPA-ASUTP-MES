@@ -1,0 +1,3 @@
+Pillow>=10.0
+NumPy>=1.24
+customtkinter>=5.2
