@@ -140,6 +140,7 @@ class DjvuGui:
         self._configure_root()
         self._build_ui()
         self._install_wheel_routing()
+        self._install_page_navigation()
         self._bind_traces()
         self._load_tools()
         self._ready = True
@@ -782,6 +783,7 @@ class DjvuGui:
         scroll.pack(side="right", fill="y", padx=2, pady=4)
         self.group_listbox.configure(yscrollcommand=scroll.set)
         self.group_listbox.bind("<Double-Button-1>", self._on_group_page_double_click)
+        self.group_listbox.bind("<Control-a>", self._on_select_all_pages)
         move = ctk.CTkFrame(pl, fg_color="transparent")
         move.pack(fill="x", pady=(6, 0))
         self._label(move, "Целевая группа:").pack(side="left")
@@ -861,15 +863,22 @@ class DjvuGui:
         )
         rowp = ctk.CTkFrame(panel, fg_color="transparent")
         rowp.pack(fill="x", padx=16)
-        self._label(rowp, "Страница:").pack(side="left")
+        rowp.grid_columnconfigure(2, weight=1)
+        self._label(rowp, "Страница:").grid(row=0, column=0, sticky="w")
+        self.prev_page_btn = self._button(rowp, "◀", lambda: self._step_page(-1), width=38)
+        self.prev_page_btn.grid(row=0, column=1, padx=(8, 4))
         self.preview_page_combo = self._combo(
             rowp,
             self.preview_page_var,
             [],
-            width=260,
-            command=lambda _v: self._schedule_preview(40),
+            width=210,
+            command=self._on_preview_page_combo_changed,
         )
-        self.preview_page_combo.pack(side="right")
+        self.preview_page_combo.grid(row=0, column=2, sticky="ew")
+        self.next_page_btn = self._button(rowp, "▶", lambda: self._step_page(1), width=38)
+        self.next_page_btn.grid(row=0, column=3, padx=(4, 0))
+        self.prev_page_tip = self._tip(self.prev_page_btn, "Предыдущая страница (клавиша ← или ↑)")
+        self.next_page_tip = self._tip(self.next_page_btn, "Следующая страница (клавиша ↓ или →)")
         imgs = ctk.CTkFrame(panel, fg_color="transparent")
         imgs.pack(padx=10, pady=(5, 0))
         for idx, title in enumerate(("Оригинал (очищенный скан)", "Результат после DjVu")):
@@ -1091,6 +1100,57 @@ class DjvuGui:
             walk = getattr(walk, "master", None)
         return None
 
+    def _install_page_navigation(self) -> None:
+        """Клавиши направления переключают страницу на вкладке групп."""
+        for sequence, delta in (
+            ("<Left>", -1),
+            ("<Up>", -1),
+            ("<Right>", 1),
+            ("<Down>", 1),
+        ):
+            self.root.bind_all(
+                sequence, lambda event, step=delta: self._on_page_nav_key(event, step), add="+"
+            )
+        self.root.bind_all("<Control-a>", self._on_select_all_key, add="+")
+
+    def _focus_blocks_navigation(self) -> bool:
+        try:
+            focus = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            focus = None
+        if focus is None:
+            return False
+        try:
+            if str(focus.winfo_toplevel()) != str(self.root):
+                return True
+            widget_class = focus.winfo_class()
+        except tk.TclError:
+            return False
+        if widget_class in ("Entry", "TEntry", "TCombobox", "Text", "Spinbox", "TSpinbox"):
+            return True
+        return widget_class == "Listbox" and focus is not self.group_listbox
+
+    def _on_page_nav_key(self, _event: Any, delta: int) -> str | None:
+        if self.tabview.get().strip() != "Группы страниц":
+            return None
+        if self._focus_blocks_navigation():
+            return None
+        self._step_page(delta)
+        return "break"
+
+    def _on_select_all_pages(self, _event: Any = None) -> str:
+        self.group_listbox.selection_set(0, tk.END)
+        self.group_listbox.activate(0)
+        self.group_listbox.focus_set()
+        return "break"
+
+    def _on_select_all_key(self, _event: Any = None) -> str | None:
+        if self.tabview.get().strip() != "Группы страниц":
+            return None
+        if self._focus_blocks_navigation():
+            return None
+        return self._on_select_all_pages()
+
     def _bind_traces(self) -> None:
         watch = [
             self.codec_var,
@@ -1305,9 +1365,19 @@ class DjvuGui:
             return "общие параметры"
         return str(self.groups[gid].get("name", gid))
 
-    def _refresh_groups_ui(self, schedule: bool = False) -> None:
+    def _refresh_groups_ui(
+        self, schedule: bool = False, keep_view: bool = False, focus_list: bool = False
+    ) -> None:
         if not hasattr(self, "group_listbox"):
             return
+        scroll_top = self.group_listbox.yview()[0] if keep_view else 0.0
+        active_index = -1
+        if keep_view:
+            try:
+                active_index = self.group_listbox.index(tk.ACTIVE)
+            except tk.TclError:
+                active_index = -1
+        had_list_focus = self.root.focus_get() is self.group_listbox
         labels = list(self._group_label_map().keys())
         mapping = self._group_label_map()
         for combo, var in (
@@ -1334,6 +1404,13 @@ class DjvuGui:
             self._group_page_labels.append(name)
             if name in selected_names:
                 self.group_listbox.selection_set(tk.END)
+        if keep_view:
+            self.group_listbox.update_idletasks()
+            self.group_listbox.yview_moveto(scroll_top)
+            if 0 <= active_index < len(self._group_page_labels):
+                self.group_listbox.activate(active_index)
+        if focus_list or had_list_focus:
+            self.group_listbox.focus_set()
         self._on_group_selected()
         assigned = sum(1 for name in self.pages if self.page_groups.get(name) in self.groups)
         if self.groups:
@@ -1450,12 +1527,37 @@ class DjvuGui:
             if i < len(self._group_page_labels)
         ]
 
-    def _on_group_page_double_click(self, event: Any) -> str:
-        """Двойной клик: показать страницу в масштабе 1× и выбрать её группу параметров."""
-        index = self.group_listbox.nearest(event.y)
-        if not (0 <= index < len(self._group_page_labels)):
-            return "break"
-        name = self._group_page_labels[index]
+    def _on_preview_page_combo_changed(self, value: str) -> None:
+        if value in self.pages:
+            self._navigate_to_page(value, focus_list=False)
+        else:
+            self._schedule_preview(40)
+
+    def _step_page(self, delta: int) -> None:
+        names = list(self.pages.keys())
+        if not names:
+            return
+        current = self.preview_page_var.get()
+        if current in names:
+            index = names.index(current) + delta
+        else:
+            index = 0 if delta > 0 else len(names) - 1
+        if 0 <= index < len(names):
+            self._navigate_to_page(names[index], focus_list=True)
+
+    def _navigate_to_page(self, name: str, focus_list: bool = True) -> None:
+        """Показать страницу в предпросмотре и синхронизировать её строку в списке."""
+        names = list(self.pages.keys())
+        if name not in self.pages:
+            return
+        index = names.index(name)
+        if hasattr(self, "group_listbox"):
+            self.group_listbox.selection_clear(0, tk.END)
+            self.group_listbox.selection_set(index)
+            self.group_listbox.activate(index)
+            self.group_listbox.see(index)
+            if focus_list and self.tabview.get().strip() == "Группы страниц":
+                self.group_listbox.focus_set()
         assigned_gid = self.page_groups.get(name)
         if assigned_gid not in self.groups:
             assigned_gid = "__base__"
@@ -1464,10 +1566,6 @@ class DjvuGui:
             (label for label, gid in mapping.items() if gid == assigned_gid),
             self.BASE_GROUP_LABEL,
         )
-        self.group_listbox.selection_clear(0, tk.END)
-        self.group_listbox.selection_set(index)
-        self.group_listbox.activate(index)
-        # Группа страницы сразу становится выбранной в редакторе параметров.
         self.group_select_var.set(group_label)
         self._on_group_selected()
         self.zoom_var.set(1.0)
@@ -1482,6 +1580,12 @@ class DjvuGui:
             "масштаб «Вся страница»",
             th.CYAN,
         )
+
+    def _on_group_page_double_click(self, event: Any) -> str:
+        """Двойной клик показывает страницу в масштабе 1× и открывает её группу."""
+        index = self.group_listbox.nearest(event.y)
+        if 0 <= index < len(self._group_page_labels):
+            self._navigate_to_page(self._group_page_labels[index], focus_list=True)
         return "break"
 
     def _move_selected_to_target(self) -> None:
@@ -1501,7 +1605,7 @@ class DjvuGui:
             else:
                 self.page_groups[name] = gid
         self._save_user_settings(False)
-        self._refresh_groups_ui(schedule=True)
+        self._refresh_groups_ui(schedule=True, keep_view=True, focus_list=True)
         self._set_status(
             f"Перемещено страниц: {len(names)} → {self._group_display_name(gid)}", th.GREEN
         )
@@ -1513,7 +1617,7 @@ class DjvuGui:
         for name in names:
             self.page_groups.pop(name, None)
         self._save_user_settings(False)
-        self._refresh_groups_ui(schedule=True)
+        self._refresh_groups_ui(schedule=True, keep_view=True, focus_list=True)
         self._set_status(f"Возвращено к общим параметрам: {len(names)} стр.", th.GREEN)
 
     def _global_group_params(self) -> dict[str, Any]:
@@ -1571,7 +1675,7 @@ class DjvuGui:
         for page_name in names:
             self.page_groups[page_name] = gid
         self._save_user_settings(False)
-        self._refresh_groups_ui(schedule=True)
+        self._refresh_groups_ui(schedule=True, keep_view=True, focus_list=True)
         self.group_select_var.set(
             next(
                 (label for label, g in self._group_label_map().items() if g == gid),
