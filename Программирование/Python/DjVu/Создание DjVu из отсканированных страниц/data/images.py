@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
+COLOR_PRESENCE_MIN = 0.001
 
 SUPPORTED_EXT = {
     ".tif",
@@ -111,7 +112,7 @@ def _box_mean(arr: np.ndarray, radius: int = 2) -> np.ndarray:
 
 
 def page_features(src: Path) -> dict[str, float]:
-    """Дешёвые признаки для выбора JB2/IW44: доля цвета и гладких полутонов."""
+    """Признаки страницы: цветные объекты, гладкие полутоны, краска и фон."""
     with Image.open(src) as im:
         im.seek(0)
         small = _to_rgb(im).resize((429, 649), Image.Resampling.BOX)
@@ -123,9 +124,16 @@ def page_features(src: Path) -> dict[str, float]:
     std = np.sqrt(np.maximum(mean_sq - mean * mean, 0.0))
     smooth = float(((mean > 90) & (mean < 238) & (std < 30)).mean())
     dark_smooth = float(((mean <= 90) & (std < 30)).mean())
+    max_channel = rgb.max(axis=2)
+    saturation = chroma / (max_channel + 1.0)
+    color_mask = (chroma > 35) & (saturation > 0.20)
+    density = _box_mean(color_mask.astype(np.float32), radius=4)
+    color_fill = float((density > 0.35).mean())
     return {
         "shade": smooth + dark_smooth,
         "color": float((chroma > 25).mean()),
+        "color_fill": color_fill,
+        "color_present": 1.0 if color_fill >= COLOR_PRESENCE_MIN else 0.0,
         "smooth": smooth,
         "dark_smooth": dark_smooth,
         "ink": float((gray < 128).mean()),
