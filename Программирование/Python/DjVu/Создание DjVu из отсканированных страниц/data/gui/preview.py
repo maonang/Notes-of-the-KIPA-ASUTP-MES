@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..codec import CodecOptions, encode_page
+from ..images import page_features
 from ..metrics import preview_pair
 from ..tools import PROJECT_ROOT
 
@@ -25,6 +26,8 @@ class PreviewResult:
     decoded: Any = None
     error: str = ""
     seconds: float = 0.0
+    color_fill: float = 0.0
+    color_present: bool = False
 
 
 def render_preview(
@@ -47,6 +50,7 @@ def render_preview(
     tmp.mkdir()
     page_path: Path | None = None
     try:
+        features = page_features(src)
         rec = encode_page(1, src, pages, tmp, tools, opts)
         page_path = pages / rec["page_file"]
         pair = preview_pair(
@@ -63,6 +67,8 @@ def render_preview(
             original=pair["original"],
             decoded=pair["decoded"],
             seconds=time.perf_counter() - started,
+            color_fill=float(features.get("color_fill", 0.0)),
+            color_present=bool(features.get("color_present", 0.0)),
         )
     except Exception as exc:  # noqa: BLE001
         return PreviewResult(source=src.name, error=str(exc))
