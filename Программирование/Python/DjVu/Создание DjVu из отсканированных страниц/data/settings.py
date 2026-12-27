@@ -12,6 +12,7 @@ CONFIG_DIR = PROJECT_ROOT / "config"
 DEFAULTS_PATH = CONFIG_DIR / "defaults.json"
 USER_PATH = CONFIG_DIR / "user.json"
 ACTIVE_PLAN_PATH = CONFIG_DIR / "active_plan.json"
+PROJECT_PATH_KEYS = ("input", "output_mode", "output_name")
 
 
 def _expand(value: Any) -> Any:
@@ -40,13 +41,20 @@ def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_settings() -> dict[str, Any]:
-    """defaults.json + config/user.json (если существует), с раскрытием %PROJECT%."""
+    """Пользовательские параметры и свежие каталоги проекта из defaults.json."""
     settings = load_defaults()
     if USER_PATH.is_file():
         try:
             user = json.loads(USER_PATH.read_text(encoding="utf-8"))
             if isinstance(user, dict):
-                settings = _merge(settings, user)
+                paths_from_defaults = {
+                    key: value for key, value in settings.items() if key in PROJECT_PATH_KEYS
+                }
+                settings = _merge(
+                    settings,
+                    {key: value for key, value in user.items() if key not in PROJECT_PATH_KEYS},
+                )
+                settings.update(paths_from_defaults)
         except (OSError, ValueError):
             pass
     return _expand(settings)
