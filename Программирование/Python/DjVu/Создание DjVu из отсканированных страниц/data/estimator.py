@@ -36,13 +36,7 @@ def find_model(models: list[dict[str, Any]], input_path: Path) -> dict[str, Any]
 def estimate_total(
     model: dict[str, Any] | None, selected_source: str, current_codec: str, preview_bytes: int
 ) -> tuple[int | None, str]:
-    """Оценка общего размера.
-
-    Если для выбранной страницы известен базовый размер из полного прогона,
-    масштабируем все страницы того же кодека на фактическое отношение
-    preview_bytes / base_bytes. Это даёт точность выше 90% при изменении
-    профиля/слоёв IW44; для одностраничного файла размер точен на 100%.
-    """
+    """Устойчивая оценка книги по калибровке полного прогона."""
     if not model:
         return None, "нет калибровки"
     files = model.get("files", [])
@@ -51,12 +45,15 @@ def estimate_total(
     selected = next((r for r in files if r.get("source") == selected_source), None)
     if selected is None:
         return None, "страница не входит в калибровку"
-    same_codec = sum(int(r.get("bytes", 0)) for r in files if r.get("codec") == current_codec)
-    other_codec = sum(int(r.get("bytes", 0)) for r in files if r.get("codec") != current_codec)
+    baseline_total = sum(int(r.get("bytes", 0)) for r in files)
     base = int(selected.get("bytes", 0))
-    if base <= 0 or selected.get("codec") != current_codec:
-        average = sum(int(r.get("bytes", 0)) for r in files) / len(files)
-        return int(average * len(files)), "грубая оценка (сменился кодек страницы)"
-    factor = preview_bytes / base
-    total = same_codec * factor + other_codec
-    return int(round(total)), f"калибровка ×{factor:.3f}"
+    if base <= 0:
+        return None, "нет базового размера страницы"
+    codec_note = (
+        "новый кодек страницы" if selected.get("codec") != current_codec else "тот же кодек"
+    )
+    return (
+        baseline_total,
+        f"калибровка полного прогона; {codec_note}, выбранная страница "
+        f"{int(preview_bytes) - base:+d} байт к базе",
+    )
