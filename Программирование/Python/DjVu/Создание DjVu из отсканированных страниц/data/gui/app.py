@@ -27,8 +27,9 @@ else:
 
 from ..codec import CodecOptions
 from ..estimator import estimate_total, find_model, load_models
-from ..grouping import autotune, resolve_page_options
-from ..images import find_pages
+from ..group_presets import load_preset, merge_groups, save_preset
+from ..grouping import GROUP_TEMPLATES, autotune, resolve_page_options
+from ..images import find_pages, page_features
 from ..outputs import build_output_path
 from ..profiles import CHROMA_DESCRIPTIONS, PRESET_DESCRIPTIONS, PRESET_SLICE, PRESETS
 from ..settings import ACTIVE_PLAN_PATH, load_settings, reset_user_settings, save_user_settings
@@ -91,6 +92,17 @@ OUTPUT_MODE_BY_UI = {label: key for label, key in OUTPUT_MODE_UI}
 OUTPUT_MODE_LABEL = {key: label for label, key in OUTPUT_MODE_UI}
 GROUP_FILTER_ALL = "Все страницы"
 GROUP_FILTER_NONE = "Без группы (общие параметры)"
+COLOR_FILTER_PRESENT = "◆ Цветные фрагменты: есть"
+COLOR_FILTER_ABSENT = "◇ Цветные фрагменты: нет"
+COLOR_FILTER_PERCENT = "↕ По проценту цвета"
+STANDARD_FLAG_TITLE = {
+    "color": "Цвет",
+    "photo": "Фото",
+    "mixed": "Вставки",
+    "text_dense": "Плотный",
+    "text": "Обычный",
+}
+STANDARD_GROUP_KEY_BY_NAME = {template["name"]: key for key, template in GROUP_TEMPLATES.items()}
 GROUP_CODEC_UI = [
     ("auto (JB2/IW44)", "auto"),
     ("iw44 (цветной)", "iw44"),
@@ -119,8 +131,17 @@ class DjvuGui:
         self.preview_zoom = float(self.settings.get("preview_zoom", 1.0) or 1.0)
         self.preview_cx = 0.5
         self.preview_cy = 0.5
+        self.preview_w = 210
+        self.preview_h = 318
+        self._preview_layout = (self.preview_w, self.preview_h)
+        self._panel_target_w = 470
+        self._preview_layout_ready = False
         self.full_original: Any = None
         self.full_decoded: Any = None
+        self.color_features: dict[str, dict[str, float]] = {}
+        self.color_futures: dict[str, Any] = {}
+        self.color_generation = 0
+        self.color_filter_after: str | None = None
         self._last_preview_source = ""
         self._zoom_drag: tuple[int, int, float, float] | None = None
         self.autotune_future: Any = None
@@ -131,6 +152,7 @@ class DjvuGui:
         self.tools: dict[str, Path] | None = None
         self.preview_executor = ThreadPoolExecutor(max_workers=1)
         self.autotune_executor = ThreadPoolExecutor(max_workers=1)
+        self.color_executor = ThreadPoolExecutor(max_workers=4)
         self.preview_future: Any = None
         self.preview_gen = 0
         self.preview_after: str | None = None
@@ -372,6 +394,7 @@ class DjvuGui:
         body.grid(row=0, column=0, sticky="nsew", padx=16, pady=(12, 4))
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
+        body.grid_columnconfigure(1, weight=0)
         self._build_left(body)
         self._build_preview(body)
         self._build_bottom()
@@ -686,9 +709,17 @@ class DjvuGui:
             "Автонастроить группы по страницам",
             self._run_autotune,
             primary=True,
-            width=300,
+            width=280,
         )
         self.autotune_btn.pack(side="left")
+        self.save_groups_btn = self._button(
+            row, "Сохранить пресет…", self._save_groups_preset_clicked, width=145
+        )
+        self.save_groups_btn.pack(side="left", padx=(6, 0))
+        self.load_groups_btn = self._button(
+            row, "Загрузить пресет…", self._load_groups_preset_clicked, width=145
+        )
+        self.load_groups_btn.pack(side="left", padx=(6, 0))
         self.autotune_tip = self._tip(
             self.autotune_btn,
             "Анализируются цветность, доля гладких серых полутонов и плотность краски. "
@@ -702,9 +733,23 @@ class DjvuGui:
             height=36,
         )
         self.autotune_status.pack(fill="x", pady=(2, 0))
+        self._tip(
+            self.save_groups_btn,
+            "Сохранить параметры, описания и правила всех групп в JSON-файл. Назначения "
+            "страниц в пресет не входят и в другом проекте выбираются заново.",
+        )
+        self._tip(
+            self.load_groups_btn,
+            "Дополнить группы текущего проекта группами из сохранённого пресета или из "
+            "config/user.json другого проекта. Группы с теми же названиями получают "
+            "параметры из файла; назначения страниц текущего проекта сохраняются.",
+        )
         self.group_select_var = tk.StringVar(value=self.BASE_GROUP_LABEL)
-        self.move_target_var = tk.StringVar(value=self.BASE_GROUP_LABEL)
+        self.move_target_var = tk.StringVar(value="")
         self.group_filter_var = tk.StringVar(value=GROUP_FILTER_ALL)
+        self.color_min_var = tk.StringVar(value="")
+        self.color_max_var = tk.StringVar(value="")
+        self.custom_target_var = tk.StringVar(value="")
         self.group_codec_var = tk.StringVar(value="auto")
         self.group_slice_var = tk.StringVar(value="100")
         self.group_bwthr_var = tk.StringVar(value="200")
@@ -761,40 +806,89 @@ class DjvuGui:
         _card, pl = self._card(scroll_frame, "Страницы и их группы")
         filter_row = ctk.CTkFrame(pl, fg_color="transparent")
         filter_row.pack(fill="x", pady=(0, 6))
-        self.group_filter_label = self._label(filter_row, "Показать группу:")
+        self.group_filter_label = self._label(filter_row, "Показать:")
         self.group_filter_label.pack(side="left")
         self.group_filter_combo = self._combo(
             filter_row,
             self.group_filter_var,
             [GROUP_FILTER_ALL],
-            width=320,
+            width=230,
             command=lambda _v: self._on_group_filter_changed(),
         )
-        self.group_filter_combo.pack(side="left", padx=(8, 0))
+        self.group_filter_combo.pack(side="left", padx=(6, 8))
+        self._label(filter_row, "Цвет от").pack(side="left")
+        self.color_min_entry = self._entry(
+            filter_row, self.color_min_var, width=54, placeholder_text="0"
+        )
+        self.color_min_entry.pack(side="left", padx=(4, 4))
+        self._label(filter_row, "до").pack(side="left")
+        self.color_max_entry = self._entry(
+            filter_row, self.color_max_var, width=54, placeholder_text="100"
+        )
+        self.color_max_entry.pack(side="left", padx=(4, 4))
+        self._label(filter_row, "%").pack(side="left")
         self.group_filter_tip = self._tip(
-            [self.group_filter_label, self.group_filter_combo],
-            "Фильтр показывает выбранную группу или все страницы. Кнопки и клавиши "
-            "перехода листают только видимые строки таблицы.",
+            [
+                self.group_filter_label,
+                self.group_filter_combo,
+                self.color_min_entry,
+                self.color_max_entry,
+            ],
+            "Групповые варианты показывают все страницы или выбранную группу в порядке имён. "
+            "Варианты с цветными фрагментами и процентом сортируют список по доле цвета по "
+            "убыванию. Поля «Цвет от» и «до» ограничивают долю цветных пикселей в процентах.",
         )
-        move = ctk.CTkFrame(pl, fg_color="transparent")
-        move.pack(fill="x", pady=(0, 6))
-        self._label(move, "Целевая группа:").pack(side="left")
-        self.move_target_combo = self._combo(
-            move, self.move_target_var, [self.BASE_GROUP_LABEL], width=260
+        target_row = ctk.CTkFrame(pl, fg_color="transparent")
+        target_row.pack(fill="x", pady=(0, 6))
+        self._label(target_row, "Целевая группа:").pack(side="left")
+        self.standard_target_bar = ctk.CTkFrame(target_row, fg_color="transparent")
+        self.standard_target_bar.pack(side="left", padx=(6, 0))
+        self.standard_target_buttons: dict[str, Any] = {}
+        for key, template in GROUP_TEMPLATES.items():
+            button = self._button(
+                self.standard_target_bar,
+                f"⚑ {STANDARD_FLAG_TITLE[key]}",
+                lambda selected=key: self._select_standard_target(selected),
+                width=88,
+            )
+            button.pack(side="left", padx=(0, 4))
+            self.standard_target_buttons[key] = button
+            self._tip(
+                button,
+                f"{template['name']}: {template['rule']}. Нажмите, чтобы выбрать целевую группу.",
+            )
+        self.custom_target_frame = ctk.CTkFrame(pl, fg_color="transparent")
+        self._label(self.custom_target_frame, "Пользовательская группа:").pack(side="left")
+        self.custom_target_combo = self._combo(
+            self.custom_target_frame,
+            self.custom_target_var,
+            [],
+            width=300,
+            command=self._on_custom_target_changed,
         )
-        self.move_target_combo.pack(side="left", padx=(6, 8))
-        self.move_selected_btn = self._button(
-            move, "Переместить выбранные →", self._move_selected_to_target, width=200
-        )
-        self.move_selected_btn.pack(side="left")
+        self.custom_target_combo.pack(side="left", padx=(8, 0))
         actions = ctk.CTkFrame(pl, fg_color="transparent")
         actions.pack(fill="x", pady=(0, 6))
-        self._button(
-            actions, "＋ Новая группа из выбранных…", self._new_group_from_selected, width=290
-        ).pack(side="left")
-        self._button(
-            actions, "Вернуть выбранные в общие", self._reset_selected_to_base, width=260
-        ).pack(side="left", padx=(8, 0))
+        self.move_action = actions
+        self.move_selected_btn = self._button(
+            actions, "Переместить →", self._move_selected_to_target, width=145
+        )
+        self.move_selected_btn.pack(side="left")
+        new_group_btn = self._button(
+            actions, "＋ Новая группа…", self._new_group_from_selected, width=210
+        )
+        new_group_btn.pack(side="left", padx=(8, 0))
+        reset_btn = self._button(
+            actions, "В общие параметры", self._reset_selected_to_base, width=180
+        )
+        reset_btn.pack(side="left", padx=(8, 0))
+        self._tip(
+            self.move_selected_btn,
+            "Переместить выбранные страницы в целевую группу, отмеченную флагом или "
+            "выбранную в списке пользовательских групп.",
+        )
+        self._tip(new_group_btn, "Создать новую пользовательскую группу из выбранных страниц.")
+        self._tip(reset_btn, "Вернуть выбранные страницы к общим параметрам без группы.")
         style = ttk.Style(self.root)
         try:
             style.theme_use("clam")
@@ -829,7 +923,7 @@ class DjvuGui:
         list_frame.pack(fill="both", expand=True)
         self.group_table = ttk.Treeview(
             list_frame,
-            columns=("page", "group"),
+            columns=("page", "group", "color"),
             show="headings",
             height=7,
             selectmode="extended",
@@ -837,8 +931,10 @@ class DjvuGui:
         )
         self.group_table.heading("page", text="Страница", anchor="w")
         self.group_table.heading("group", text="Группа", anchor="w")
+        self.group_table.heading("color", text="Цветные фрагменты", anchor="w")
         self.group_table.column("page", width=145, minwidth=120, stretch=False, anchor="w")
-        self.group_table.column("group", width=350, minwidth=220, stretch=True, anchor="w")
+        self.group_table.column("group", width=260, minwidth=180, stretch=True, anchor="w")
+        self.group_table.column("color", width=220, minwidth=185, stretch=False, anchor="w")
         self.group_table.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
         scroll = StableCTkScrollbar(
             list_frame,
@@ -855,7 +951,7 @@ class DjvuGui:
             "Одиночный клик открывает страницу в живом предпросмотре. Ctrl+клик или "
             "Shift+клик выбирают несколько строк, Ctrl+A выделяет все. Фильтр ограничивает "
             "таблицу и переходы кнопками и клавишами направления. Целевая группа и кнопка "
-            "«Переместить выбранные →» находятся над таблицей.",
+            "«Переместить →» находятся над таблицей.",
         )
 
     def _build_log_tab(self) -> None:
@@ -894,8 +990,9 @@ class DjvuGui:
             border_color=th.BORDER,
             width=470,
         )
-        panel.grid(row=0, column=1, sticky="nsew")
+        panel.grid(row=0, column=1, sticky="nse")
         panel.grid_propagate(False)
+        self.preview_panel = panel
         self.preview_title = ctk.CTkLabel(
             panel,
             text="Живой предпросмотр",
@@ -930,6 +1027,7 @@ class DjvuGui:
         self.next_page_tip = self._tip(self.next_page_btn, "Следующая страница (клавиша ↓ или →)")
         imgs = ctk.CTkFrame(panel, fg_color="transparent")
         imgs.pack(padx=10, pady=(5, 0))
+        self.preview_imgs = imgs
         for idx, title in enumerate(("Оригинал (очищенный скан)", "Результат после DjVu")):
             col = ctk.CTkFrame(imgs, fg_color="transparent")
             col.grid(row=0, column=idx, padx=4)
@@ -959,7 +1057,7 @@ class DjvuGui:
             orientation="vertical",
             command=self._on_v_scroll,
             width=14,
-            height=self.PREVIEW_H,
+            height=self.preview_h,
             fg_color="#101e32",
             button_color="#3b5b8c",
             button_hover_color="#5b7db3",
@@ -1022,6 +1120,15 @@ class DjvuGui:
             anchor="w",
         )
         self.preview_codec_label.pack(fill="x", padx=16, pady=(6, 0))
+        self.preview_color_label = ctk.CTkLabel(
+            panel,
+            text="Цветные фрагменты: —",
+            font=self.f_bold,
+            text_color=th.MUTED,
+            height=22,
+            anchor="w",
+        )
+        self.preview_color_label.pack(fill="x", padx=16)
         self.preview_size_label = ctk.CTkLabel(
             panel,
             text="Размер страницы: —",
@@ -1072,6 +1179,9 @@ class DjvuGui:
             holder.bind("<B1-Motion>", self._zoom_motion)
             holder.bind("<ButtonRelease-1>", self._zoom_release)
             holder.bind("<MouseWheel>", self._zoom_wheel)
+        panel.bind("<Configure>", self._on_preview_panel_configure, add="+")
+        self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.after(150, self._activate_preview_resize)
 
     def _build_bottom(self) -> None:
         bottom = ctk.CTkFrame(self.root, fg_color="transparent")
@@ -1224,6 +1334,8 @@ class DjvuGui:
             var.trace_add("write", lambda *_a: self._schedule_preview())
         self.input_var.trace_add("write", lambda *_a: self._schedule_input_reload())
         self.output_name_var.trace_add("write", lambda *_a: self._refresh_output_path())
+        for var in (self.color_min_var, self.color_max_var):
+            var.trace_add("write", lambda *_a: self._schedule_color_filter())
         self.ocr_var.trace_add("write", lambda *_a: self._schedule_preview())
         self._on_codec_change()
         self._refresh_mode_state()
@@ -1284,12 +1396,71 @@ class DjvuGui:
         else:
             self.preview_page_var.set("")
         self._reload_models()
+        self._start_color_analysis(files)
         self._refresh_groups_ui()
         if schedule:
             self._schedule_preview(30)
 
     def _reload_models(self) -> None:
         self.models = load_models(SCRIPT_DIR / "config" / "calibration")
+
+    def _start_color_analysis(self, files: list[Path]) -> None:
+        """Запустить оценку цветных фрагментов для строк таблицы в фоне."""
+        self.color_generation += 1
+        generation = self.color_generation
+        self.color_features = {}
+        self.color_futures = {
+            path.name: (generation, self.color_executor.submit(page_features, path))
+            for path in files
+        }
+        if self.color_futures:
+            self.root.after(80, lambda: self._poll_color_analysis(generation))
+
+    def _poll_color_analysis(self, generation: int) -> None:
+        if generation != self.color_generation:
+            return
+        pending = False
+        for name in list(self.color_futures):
+            future = self.color_futures[name][1]
+            if not future.done():
+                pending = True
+                continue
+            del self.color_futures[name]
+            try:
+                features = future.result()
+            except Exception:  # noqa: BLE001
+                features = {"color_fill": 0.0, "color_present": 0.0}
+            self.color_features[name] = features
+            if self.group_table.exists(name):
+                self.group_table.set(name, "color", self._color_cell(name))
+        if pending:
+            self.root.after(100, lambda: self._poll_color_analysis(generation))
+            return
+        had_focus = self.root.focus_get() is self.group_table
+        self._refresh_groups_ui(keep_view=True, focus_list=had_focus)
+
+    def _color_percent(self, name: str) -> float | None:
+        features = self.color_features.get(name)
+        if features is None:
+            return None
+        return float(features.get("color_fill", 0.0)) * 100.0
+
+    def _color_cell(self, name: str) -> str:
+        percent = self._color_percent(name)
+        if percent is None:
+            return "Анализ…"
+        features = self.color_features.get(name, {})
+        value = self._format_color_percent(percent)
+        if features.get("color_present", 0.0) >= 0.5:
+            return f"◆ Есть · {value}"
+        return f"◇ Нет · {value}"
+
+    def _format_color_percent(self, percent: float) -> str:
+        if percent == 0:
+            return "0%"
+        if percent < 0.1:
+            return f"{percent:.3f}".replace(".", ",") + "%"
+        return f"{percent:.2f}".replace(".", ",") + "%"
 
     # ------------------------------------------------------- settings JSON
     def _collect_settings(self) -> dict[str, Any]:
@@ -1416,19 +1587,156 @@ class DjvuGui:
             return "общие параметры"
         return str(self.groups[gid].get("name", gid))
 
+    def _select_standard_target(self, key: str) -> None:
+        gid = next(
+            (
+                gid
+                for gid, group in self.groups.items()
+                if STANDARD_GROUP_KEY_BY_NAME.get(str(group.get("name", ""))) == key
+            ),
+            "",
+        )
+        if not gid:
+            template = GROUP_TEMPLATES.get(key)
+            if not template:
+                return
+            number = 1
+            while f"g{number}" in self.groups:
+                number += 1
+            gid = f"g{number}"
+            self.groups[gid] = {
+                "name": template["name"],
+                "description": template["description"],
+                "rule": template["rule"],
+                "params": copy.deepcopy(template["params"]),
+            }
+            self._save_user_settings(False)
+            self._refresh_groups_ui(schedule=False)
+        label = next(
+            (label for label, mapped in self._group_label_map().items() if mapped == gid),
+            "",
+        )
+        if not label:
+            return
+        self.move_target_var.set(label)
+        self.custom_target_var.set("")
+        self._refresh_target_controls()
+
+    def _on_custom_target_changed(self, value: str) -> None:
+        if value:
+            self.move_target_var.set(value)
+            self._refresh_target_controls()
+
+    def _refresh_target_controls(self) -> None:
+        if not hasattr(self, "standard_target_buttons"):
+            return
+        mapping = self._group_label_map()
+        standard_gid_by_key = {}
+        for gid, group in self.groups.items():
+            key = STANDARD_GROUP_KEY_BY_NAME.get(str(group.get("name", "")))
+            if key:
+                standard_gid_by_key[key] = gid
+        standard_ids = set(standard_gid_by_key.values())
+        current_gid = mapping.get(self.move_target_var.get())
+        if current_gid in (None, "__base__"):
+            self.move_target_var.set("")
+            current_gid = None
+        for key, button in self.standard_target_buttons.items():
+            gid = standard_gid_by_key.get(key)
+            active = gid is not None and gid == current_gid
+            button.configure(
+                state="normal",
+                fg_color=th.ACCENT if active else "#1a2c45",
+                hover_color=th.ACCENT_HOVER if active else "#243b5c",
+                text_color="#ffffff" if active else th.TEXT,
+            )
+        custom_pairs = [
+            (gid, label)
+            for label, gid in mapping.items()
+            if gid != "__base__" and gid not in standard_ids
+        ]
+        custom_labels = [label for _gid, label in custom_pairs]
+        self.custom_target_combo.configure(values=custom_labels)
+        if custom_labels:
+            if not self.custom_target_frame.winfo_manager():
+                self.custom_target_frame.pack(fill="x", pady=(0, 6), before=self.move_action)
+            current_custom = next((label for gid, label in custom_pairs if gid == current_gid), "")
+            self.custom_target_var.set(current_custom)
+        else:
+            self.custom_target_var.set("")
+            if self.custom_target_frame.winfo_manager():
+                self.custom_target_frame.pack_forget()
+
+    def _schedule_color_filter(self) -> None:
+        if not self._ready:
+            return
+        if self.color_filter_after is not None:
+            try:
+                self.root.after_cancel(self.color_filter_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self.color_filter_after = self.root.after(250, self._apply_color_range_filter)
+
+    def _apply_color_range_filter(self) -> None:
+        self.color_filter_after = None
+        self._refresh_groups_ui(schedule=False, focus_list=False)
+
+    def _color_percent_bounds(self) -> tuple[float | None, float | None]:
+        def parse(var: tk.StringVar) -> float | None:
+            text = var.get().strip().replace(",", ".")
+            if not text:
+                return None
+            try:
+                return max(0.0, min(100.0, float(text)))
+            except ValueError:
+                return None
+
+        return parse(self.color_min_var), parse(self.color_max_var)
+
     def _filtered_group_pages(self) -> list[str]:
         value = self.group_filter_var.get()
-        if value == GROUP_FILTER_ALL:
-            return list(self.pages)
-        if value == GROUP_FILTER_NONE:
-            gid = "__base__"
+        color_mode = value in (COLOR_FILTER_PRESENT, COLOR_FILTER_ABSENT, COLOR_FILTER_PERCENT)
+        if value in (COLOR_FILTER_PRESENT, COLOR_FILTER_ABSENT):
+            names = []
+            for name in self.pages:
+                features = self.color_features.get(name)
+                if features is None:
+                    names.append(name)
+                    continue
+                present = features.get("color_present", 0.0) >= 0.5
+                if present == (value == COLOR_FILTER_PRESENT):
+                    names.append(name)
+        elif value == COLOR_FILTER_PERCENT:
+            names = list(self.pages)
         else:
-            gid = self._group_label_map().get(value)
-        if gid == "__base__":
-            return [name for name in self.pages if self.page_groups.get(name) not in self.groups]
-        if gid in self.groups:
-            return [name for name in self.pages if self.page_groups.get(name) == gid]
-        return list(self.pages)
+            gid = "__base__" if value == GROUP_FILTER_NONE else self._group_label_map().get(value)
+            if value == GROUP_FILTER_ALL or gid not in self.groups and gid != "__base__":
+                names = list(self.pages)
+            elif gid == "__base__":
+                names = [
+                    name for name in self.pages if self.page_groups.get(name) not in self.groups
+                ]
+            else:
+                names = [name for name in self.pages if self.page_groups.get(name) == gid]
+        low, high = self._color_percent_bounds()
+        if low is not None or high is not None:
+            filtered = []
+            for name in names:
+                percent = self._color_percent(name)
+                if percent is None:
+                    filtered.append(name)
+                elif (low is None or percent >= low) and (high is None or percent <= high):
+                    filtered.append(name)
+            names = filtered
+        if color_mode:
+            names.sort(
+                key=lambda name: (
+                    (1, 0.0)
+                    if self._color_percent(name) is None
+                    else (0, -float(self._color_percent(name) or 0.0))
+                )
+            )
+        return names
 
     def _on_group_filter_changed(self) -> None:
         self._refresh_groups_ui(schedule=False, focus_list=True)
@@ -1443,19 +1751,18 @@ class DjvuGui:
         had_list_focus = self.root.focus_get() is self.group_table
         mapping = self._group_label_map()
         labels = list(mapping.keys())
-        for combo, var in (
-            (self.group_select_combo, self.group_select_var),
-            (self.move_target_combo, self.move_target_var),
-        ):
-            old_gid = mapping.get(var.get(), "__base__")
-            combo.configure(values=labels)
-            new_label = next(
-                (label for label, gid in mapping.items() if gid == old_gid), self.BASE_GROUP_LABEL
-            )
-            var.set(new_label)
-        filter_labels = [GROUP_FILTER_ALL, GROUP_FILTER_NONE] + [
-            f"{gid}: {group.get('name', gid)}" for gid, group in self.groups.items()
-        ]
+        old_gid = mapping.get(self.group_select_var.get(), "__base__")
+        self.group_select_combo.configure(values=labels)
+        new_label = next(
+            (label for label, gid in mapping.items() if gid == old_gid), self.BASE_GROUP_LABEL
+        )
+        self.group_select_var.set(new_label)
+        self._refresh_target_controls()
+        filter_labels = (
+            [GROUP_FILTER_ALL, GROUP_FILTER_NONE]
+            + [f"{gid}: {group.get('name', gid)}" for gid, group in self.groups.items()]
+            + [COLOR_FILTER_PRESENT, COLOR_FILTER_ABSENT, COLOR_FILTER_PERCENT]
+        )
         if self.group_filter_var.get() not in filter_labels:
             self.group_filter_var.set(GROUP_FILTER_ALL)
         self.group_filter_combo.configure(values=filter_labels)
@@ -1468,7 +1775,10 @@ class DjvuGui:
         for name in visible_names:
             gid = self.page_groups.get(name)
             self.group_table.insert(
-                "", "end", iid=name, values=(name, self._group_display_name(gid))
+                "",
+                "end",
+                iid=name,
+                values=(name, self._group_display_name(gid), self._color_cell(name)),
             )
             self._group_page_labels.append(name)
         selected_visible = [name for name in visible_names if name in selected_names]
@@ -1665,12 +1975,17 @@ class DjvuGui:
             )
             return
         mapping = self._group_label_map()
-        gid = mapping.get(self.move_target_var.get(), "__base__")
+        gid = mapping.get(self.move_target_var.get())
+        if not gid or gid not in self.groups:
+            messagebox.showinfo(
+                "Не выбрана целевая группа",
+                "Нажмите кнопку с флагом стандартной группы или выберите пользовательскую "
+                "группу в выпадающем списке.",
+                parent=self.root,
+            )
+            return
         for name in names:
-            if gid == "__base__":
-                self.page_groups.pop(name, None)
-            else:
-                self.page_groups[name] = gid
+            self.page_groups[name] = gid
         self._save_user_settings(False)
         self._refresh_groups_ui(schedule=True, keep_view=True, focus_list=True)
         self._set_status(
@@ -1751,6 +2066,54 @@ class DjvuGui:
         )
         self._on_group_selected()
         self._set_status(f"Создана группа «{name}»: {len(names)} стр.", th.GREEN)
+
+    def _save_groups_preset_clicked(self) -> None:
+        if not self.groups:
+            messagebox.showinfo(
+                "Нет групп для сохранения",
+                "Сначала создайте или автонастройте группы страниц.",
+                parent=self.root,
+            )
+            return
+        initial_dir = SCRIPT_DIR / "presets"
+        chosen = filedialog.asksaveasfilename(
+            title="Сохранить пресет групп DjVuBook",
+            initialdir=str(initial_dir if initial_dir.is_dir() else SCRIPT_DIR),
+            initialfile="groups_preset.json",
+            defaultextension=".json",
+            filetypes=[("Пресет групп DjVuBook", "*.json"), ("Все файлы", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            save_preset(self.groups, Path(chosen))
+        except OSError as exc:
+            messagebox.showwarning("Не удалось сохранить пресет", str(exc), parent=self.root)
+            return
+        self._set_status(f"Пресет групп сохранён: {Path(chosen).name}", th.GREEN)
+
+    def _load_groups_preset_clicked(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="Загрузить пресет групп DjVuBook",
+            initialdir=str(SCRIPT_DIR),
+            filetypes=[("Пресет групп DjVuBook", "*.json"), ("Все файлы", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            preset = load_preset(Path(chosen))
+            merged, added, updated = merge_groups(self.groups, preset)
+        except ValueError as exc:
+            messagebox.showwarning("Не удалось загрузить пресет", str(exc), parent=self.root)
+            return
+        self.groups = merged
+        self._save_user_settings(False)
+        self._refresh_groups_ui(schedule=True)
+        self._set_status(
+            f"Пресет групп загружен: добавлено {added}, обновлено {updated}; "
+            "назначения страниц проекта сохранены.",
+            th.GREEN,
+        )
 
     # --------------------------------------------------- auto-tuning UI
     def _run_autotune(self) -> None:
@@ -2024,6 +2387,67 @@ class DjvuGui:
     PREVIEW_W = 210
     PREVIEW_H = 318
 
+    def _activate_preview_resize(self) -> None:
+        self._preview_layout_ready = True
+        self._update_preview_width()
+
+    def _on_root_configure(self, event: Any) -> None:
+        if str(getattr(event, "widget", "")) != str(self.root):
+            return
+        if not self._preview_layout_ready or not hasattr(self, "preview_panel"):
+            return
+        self._update_preview_width()
+
+    def _update_preview_width(self) -> None:
+        try:
+            from customtkinter.windows.widgets.scaling import ScalingTracker
+
+            scaling = float(ScalingTracker.get_widget_scaling(self.preview_panel))
+        except Exception:  # noqa: BLE001
+            scaling = 1.0
+        logical_width = int(self.root.winfo_width() / max(scaling, 0.1))
+        logical_height = int(self.preview_panel.winfo_height() / max(scaling, 0.1))
+        target = 470 + int(max(0, logical_width - 1200) * 0.75)
+        if target == self._panel_target_w:
+            return
+        self._panel_target_w = target
+        self._apply_preview_geometry(target, logical_height)
+        self.preview_panel.configure(width=target)
+
+    def _on_preview_panel_configure(self, event: Any) -> None:
+        """Расширить миниатюры вместе с окном, сохраняя место для сведений под ними."""
+        if not self._preview_layout_ready:
+            return
+        try:
+            scaling = float(self.preview_panel._get_widget_scaling())
+        except Exception:  # noqa: BLE001
+            scaling = 1.0
+        panel_w = int(getattr(event, "width", 0) / max(scaling, 0.1))
+        panel_h = int(getattr(event, "height", 0) / max(scaling, 0.1))
+        panel_w = min(panel_w, self._panel_target_w)
+        self._apply_preview_geometry(panel_w, panel_h)
+
+    def _apply_preview_geometry(self, panel_w: int, panel_h: int) -> None:
+        if panel_w < 360 or panel_h < 360 or not hasattr(self, "orig_holder"):
+            return
+        self.estimate_hint.configure(wraplength=max(300, panel_w - 64))
+        available_w = (panel_w - 54) // 2
+        desired_w = max(self.PREVIEW_W, available_w)
+        desired_h = int(round(desired_w * self.PREVIEW_H / self.PREVIEW_W))
+        max_h = max(self.PREVIEW_H, panel_h - 430)
+        new_h = min(desired_h, max_h)
+        new_w = max(self.PREVIEW_W, int(round(new_h * self.PREVIEW_W / self.PREVIEW_H)))
+        if (new_w, new_h) == self._preview_layout:
+            return
+        self.preview_w, self.preview_h = new_w, new_h
+        self._preview_layout = (new_w, new_h)
+        for holder in (self.orig_holder, self.dec_holder):
+            holder.configure(width=new_w, height=new_h)
+        self.v_scroll.configure(height=new_h)
+        self.h_scroll.configure(width=2 * new_w + 4)
+        if self.full_original is not None and self.full_decoded is not None:
+            self._render_zoom()
+
     def _zoom_factor(self) -> float:
         try:
             return max(1.0, min(16.0, float(self.zoom_var.get())))
@@ -2035,10 +2459,10 @@ class DjvuGui:
         if self.full_original is None:
             return 0.0, 0.0, 1.0
         w, h = self.full_original.size
-        base = min(self.PREVIEW_W / w, self.PREVIEW_H / h)
+        base = min(self.preview_w / w, self.preview_h / h)
         pixel_scale = base * zoom
-        visible_w = self.PREVIEW_W / pixel_scale
-        visible_h = self.PREVIEW_H / pixel_scale
+        visible_w = self.preview_w / pixel_scale
+        visible_h = self.preview_h / pixel_scale
         cx = self.preview_cx * w
         cy = self.preview_cy * h
         if visible_w < w:
@@ -2061,28 +2485,28 @@ class DjvuGui:
         cx, cy, pixel_scale = self._clamped_center(zoom)
         self.preview_cx = cx / w
         self.preview_cy = cy / h
-        visible_w = self.PREVIEW_W / pixel_scale
-        visible_h = self.PREVIEW_H / pixel_scale
+        visible_w = self.preview_w / pixel_scale
+        visible_h = self.preview_h / pixel_scale
         left, top = cx - visible_w / 2, cy - visible_h / 2
         right, bottom = cx + visible_w / 2, cy + visible_h / 2
         ix0, iy0 = max(0, int(math.floor(left))), max(0, int(math.floor(top)))
         ix1, iy1 = min(w, int(math.ceil(right))), min(h, int(math.ceil(bottom)))
         dx0, dy0 = (ix0 - left) * pixel_scale, (iy0 - top) * pixel_scale
-        dw = max(1, min(self.PREVIEW_W, int(round((ix1 - ix0) * pixel_scale))))
-        dh = max(1, min(self.PREVIEW_H, int(round((iy1 - iy0) * pixel_scale))))
+        dw = max(1, min(self.preview_w, int(round((ix1 - ix0) * pixel_scale))))
+        dh = max(1, min(self.preview_h, int(round((iy1 - iy0) * pixel_scale))))
         for img, attr, holder in (
             (self.full_original, "_img_original", self.orig_holder),
             (self.full_decoded, "_img_decoded", self.dec_holder),
         ):
-            canvas = Image.new("RGB", (self.PREVIEW_W, self.PREVIEW_H), "#081221")
+            canvas = Image.new("RGB", (self.preview_w, self.preview_h), "#081221")
             crop = img.crop((ix0, iy0, ix1, iy1)).resize((dw, dh), Image.Resampling.LANCZOS)
             canvas.paste(crop, (max(0, int(round(dx0))), max(0, int(round(dy0)))))
             image = ctk.CTkImage(
-                light_image=canvas, dark_image=canvas, size=(self.PREVIEW_W, self.PREVIEW_H)
+                light_image=canvas, dark_image=canvas, size=(self.preview_w, self.preview_h)
             )
             setattr(self, attr, image)
             holder.configure(image=image, text="")
-        base = min(self.PREVIEW_W / w, self.PREVIEW_H / h)
+        base = min(self.preview_w / w, self.preview_h / h)
         native = base * zoom * 100
         if zoom <= 1.01:
             self.zoom_caption.configure(text=f"1.0× · вся страница · {native:.0f}%")
@@ -2096,8 +2520,8 @@ class DjvuGui:
             return
         w, h = self.full_original.size
         cx, cy, pixel_scale = self._clamped_center(zoom)
-        visible_w = self.PREVIEW_W / pixel_scale
-        visible_h = self.PREVIEW_H / pixel_scale
+        visible_w = self.preview_w / pixel_scale
+        visible_h = self.preview_h / pixel_scale
         if visible_w < w - 1e-6:
             left = max(0.0, min(w - visible_w, cx - visible_w / 2))
             self.h_scroll.configure(button_color="#3b5b8c")
@@ -2125,8 +2549,8 @@ class DjvuGui:
         zoom = self._zoom_factor()
         w, h = self.full_original.size
         cx, cy, pixel_scale = self._clamped_center(zoom)
-        visible_w = self.PREVIEW_W / pixel_scale
-        visible_h = self.PREVIEW_H / pixel_scale
+        visible_w = self.preview_w / pixel_scale
+        visible_h = self.preview_h / pixel_scale
         action = str(args[0])
         amount = float(args[1]) if len(args) > 1 else 0.0
         if axis == "h":
@@ -2166,11 +2590,11 @@ class DjvuGui:
         self._render_zoom()
 
     def _zoom_widget_xy(self, event: Any) -> tuple[int, int]:
-        x = getattr(event, "x", self.PREVIEW_W // 2)
-        y = getattr(event, "y", self.PREVIEW_H // 2)
+        x = getattr(event, "x", self.preview_w // 2)
+        y = getattr(event, "y", self.preview_h // 2)
         # CTkLabel может отдавать координаты внутреннего Canvas меньше картинки
-        x = max(0, min(self.PREVIEW_W - 1, int(x)))
-        y = max(0, min(self.PREVIEW_H - 1, int(y)))
+        x = max(0, min(self.preview_w - 1, int(x)))
+        y = max(0, min(self.preview_h - 1, int(y)))
         return x, y
 
     def _zoom_wheel(self, event: Any) -> str:
@@ -2185,12 +2609,12 @@ class DjvuGui:
         w, h = self.full_original.size
         _, _, old_ps = self._clamped_center(old_zoom)
         cx, cy, _ = self._clamped_center(old_zoom)
-        base = min(self.PREVIEW_W / w, self.PREVIEW_H / h)
+        base = min(self.preview_w / w, self.preview_h / h)
         new_ps = base * new_zoom
-        src_x = cx + (x - self.PREVIEW_W / 2) / old_ps
-        src_y = cy + (y - self.PREVIEW_H / 2) / old_ps
-        new_cx = src_x - (x - self.PREVIEW_W / 2) / new_ps
-        new_cy = src_y - (y - self.PREVIEW_H / 2) / new_ps
+        src_x = cx + (x - self.preview_w / 2) / old_ps
+        src_y = cy + (y - self.preview_h / 2) / old_ps
+        new_cx = src_x - (x - self.preview_w / 2) / new_ps
+        new_cy = src_y - (y - self.preview_h / 2) / new_ps
         self.preview_cx = max(0.0, min(1.0, new_cx / w))
         self.preview_cy = max(0.0, min(1.0, new_cy / h))
         self.zoom_var.set(new_zoom)
@@ -2212,7 +2636,7 @@ class DjvuGui:
         x, y = self._zoom_widget_xy(event)
         w, h = self.full_original.size
         zoom = self._zoom_factor()
-        base = min(self.PREVIEW_W / w, self.PREVIEW_H / h)
+        base = min(self.preview_w / w, self.preview_h / h)
         pixel_scale = base * zoom
         new_cx = start_cx * w - (x - start_x) / pixel_scale
         new_cy = start_cy * h - (y - start_y) / pixel_scale
@@ -2239,6 +2663,24 @@ class DjvuGui:
         self._render_zoom()
         codec_name = "чёрно-белый JB2 (cjb2)" if res.codec == "jb2" else "цветной IW44 (c44)"
         self.preview_codec_label.configure(text=f"Кодек страницы: {codec_name}")
+        features = {
+            "color_fill": res.color_fill,
+            "color_present": 1.0 if res.color_present else 0.0,
+        }
+        self.color_features[res.source] = features
+        if hasattr(self, "group_table") and self.group_table.exists(res.source):
+            self.group_table.set(res.source, "color", self._color_cell(res.source))
+        percent_text = self._format_color_percent(res.color_fill * 100.0)
+        if res.color_present:
+            self.preview_color_label.configure(
+                text=f"◆ Цветные фрагменты: есть · {percent_text}",
+                text_color="#f472b6",
+            )
+        else:
+            self.preview_color_label.configure(
+                text=f"◇ Цветных фрагментов нет · {percent_text}",
+                text_color=th.MUTED,
+            )
         self.preview_size_label.configure(
             text=f"Размер этой страницы: {res.page_bytes / 1024:.1f} КБ ({res.page_bytes:,} байт) — точно"
         )
@@ -2586,6 +3028,7 @@ class DjvuGui:
         try:
             self.preview_executor.shutdown(wait=False, cancel_futures=True)
             self.autotune_executor.shutdown(wait=False, cancel_futures=True)
+            self.color_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
             pass
         self.root.destroy()
