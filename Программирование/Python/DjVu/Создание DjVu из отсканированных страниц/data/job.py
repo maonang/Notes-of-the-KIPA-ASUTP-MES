@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from .codec import CodecOptions
+from .errors import format_exception_block
 from .grouping import load_plan
 from .ocr import OcrOptions, find_tesseract, resolve_tessdata
 from .pipeline import run_pipeline
@@ -212,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def _run_main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     script_dir = Path(__file__).resolve().parent.parent
@@ -239,7 +240,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         opts = build_codec_options(args)
     except ValueError as exc:
-        print(f"ОШИБКА параметров: {exc}", file=sys.stderr)
+        for line in format_exception_block(exc, headline="ОШИБКА ПАРАМЕТРОВ ЗАПУСКА:"):
+            print(line, file=sys.stderr)
         return 2
     ocr_opts = OcrOptions(
         enabled=bool(args.ocr),
@@ -259,10 +261,19 @@ def main(argv: list[str] | None = None) -> int:
             print("ВНИМАНИЕ: cjb2 не найден; доступен только IW44.", file=sys.stderr)
             opts.codec = "iw44"
     except (FileNotFoundError, OSError) as exc:
-        print(f"ОШИБКА: {exc}", file=sys.stderr)
+        for line in format_exception_block(
+            exc, headline="ОШИБКА ПОДГОТОВКИ ВСТРОЕННЫХ ИНСТРУМЕНТОВ:"
+        ):
+            print(line, file=sys.stderr)
         return 2
     workers = args.workers if args.workers > 0 else min(6, os.cpu_count() or 1)
     plan = load_plan(Path(args.plan).expanduser().resolve()) if args.plan else None
+    if args.plan and plan is None:
+        print(
+            f"ВНИМАНИЕ: план групп {args.plan} не прочитан как корректный JSON; "
+            "используются общие параметры кодирования.",
+            file=sys.stderr,
+        )
     return run_pipeline(
         input_path,
         output,
@@ -279,3 +290,13 @@ def main(argv: list[str] | None = None) -> int:
         plan=plan,
         dry_run=args.dry_run,
     )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Запустить обработчик и записать подробное описание неожиданной ошибки."""
+    try:
+        return _run_main(argv)
+    except Exception as exc:  # noqa: BLE001
+        for line in format_exception_block(exc, headline="КРИТИЧЕСКАЯ ОШИБКА ОБРАБОТЧИКА КНИГИ:"):
+            print(line, file=sys.stderr)
+        return 3

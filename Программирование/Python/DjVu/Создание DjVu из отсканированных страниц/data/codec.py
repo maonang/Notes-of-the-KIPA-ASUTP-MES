@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .errors import BookError
 from .images import choose_codec, page_features, prepare_pbm, prepare_ppm
 from .profiles import CHROMA_FLAGS
 from .tools import decode_error, run_quiet
@@ -86,10 +87,19 @@ def encode_page(
         try:
             proc = run_quiet(cmd, timeout=opts.timeout)
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"Кодировщик не уложился в {opts.timeout:.0f} с") from exc
+            tool = Path(cmd[0]).name
+            raise BookError(
+                f"{tool} не завершил кодирование страницы {src.name} за {opts.timeout:g} с. "
+                "Процесс остановлен по тайм-ауту; страница могла быть слишком большой, "
+                "а параметры кодека — неподходящими."
+            ) from exc
         if proc.returncode != 0 or not page_path.exists():
-            raise RuntimeError(
-                f"{Path(cmd[0]).name} вернул код {proc.returncode}: {decode_error(proc)}"
+            tool = Path(cmd[0]).name
+            details = decode_error(proc) or "диагностического вывода нет"
+            raise BookError(
+                f"{tool} завершился с кодом {proc.returncode} при кодировании {src.name}. "
+                f"Причины: неподходящие параметры кодека, повреждённый исходник или нехватка "
+                f"ресурсов. Вывод утилиты: {details}"
             )
         return {
             "page": index,

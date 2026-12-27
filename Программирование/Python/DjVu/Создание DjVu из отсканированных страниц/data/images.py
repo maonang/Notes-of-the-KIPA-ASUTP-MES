@@ -10,7 +10,6 @@ import numpy as np
 from PIL import Image
 
 Image.MAX_IMAGE_PIXELS = None
-COLOR_PRESENCE_MIN = 0.001
 
 SUPPORTED_EXT = {
     ".tif",
@@ -133,7 +132,7 @@ def page_features(src: Path) -> dict[str, float]:
         "shade": smooth + dark_smooth,
         "color": float((chroma > 25).mean()),
         "color_fill": color_fill,
-        "color_present": 1.0 if color_fill >= COLOR_PRESENCE_MIN else 0.0,
+        "color_present": 1.0 if color_fill > 0.0 else 0.0,
         "smooth": smooth,
         "dark_smooth": dark_smooth,
         "ink": float((gray < 128).mean()),

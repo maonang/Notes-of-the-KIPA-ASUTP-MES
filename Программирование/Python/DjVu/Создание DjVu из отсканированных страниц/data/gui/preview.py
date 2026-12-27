@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import tempfile
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+from PIL import Image
 
 from ..codec import CodecOptions, encode_page
 from ..images import page_features
@@ -28,6 +31,72 @@ class PreviewResult:
     seconds: float = 0.0
     color_fill: float = 0.0
     color_present: bool = False
+    prefetched: bool = False
+
+
+@dataclass
+class CachedPreview:
+    """Сжатая копия предпросмотра для быстрого перелистывания страниц."""
+
+    source: str
+    codec: str
+    page_bytes: int
+    psnr: float
+    ink_psnr: float
+    seconds: float
+    color_fill: float
+    color_present: bool
+    original_jpeg: bytes
+    decoded_jpeg: bytes
+
+
+def pack_preview(
+    result: PreviewResult, max_width: int = 480, max_height: int = 720, quality: int = 88
+) -> CachedPreview:
+    """Уменьшить изображения предпросмотра и сжать их для памяти кэша."""
+
+    def pack(image: Any) -> bytes:
+        small = image.copy()
+        small.thumbnail((max_width, max_height), Image.Resampling.LANCZOS)
+        buffer = BytesIO()
+        small.save(buffer, format="JPEG", quality=quality, optimize=True)
+        small.close()
+        return buffer.getvalue()
+
+    return CachedPreview(
+        source=result.source,
+        codec=result.codec,
+        page_bytes=result.page_bytes,
+        psnr=result.psnr,
+        ink_psnr=result.ink_psnr,
+        seconds=result.seconds,
+        color_fill=result.color_fill,
+        color_present=result.color_present,
+        original_jpeg=pack(result.original),
+        decoded_jpeg=pack(result.decoded),
+    )
+
+
+def unpack_preview(cached: CachedPreview) -> PreviewResult:
+    """Восстановить изображения из кэша при переходе на страницу."""
+
+    def unpack(data: bytes) -> Any:
+        with Image.open(BytesIO(data)) as image:
+            return image.convert("RGB")
+
+    return PreviewResult(
+        source=cached.source,
+        codec=cached.codec,
+        page_bytes=cached.page_bytes,
+        psnr=cached.psnr,
+        ink_psnr=cached.ink_psnr,
+        original=unpack(cached.original_jpeg),
+        decoded=unpack(cached.decoded_jpeg),
+        seconds=cached.seconds,
+        color_fill=cached.color_fill,
+        color_present=cached.color_present,
+        prefetched=True,
+    )
 
 
 def render_preview(

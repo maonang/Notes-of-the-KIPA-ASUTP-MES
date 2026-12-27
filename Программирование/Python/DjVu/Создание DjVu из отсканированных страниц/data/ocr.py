@@ -5,11 +5,13 @@ from __future__ import annotations
 import csv
 import os
 import shutil
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .errors import BookError
 from .tokens import analyze_token
 from .tools import MODULE_DIR, decode_error, run_quiet
 
@@ -28,6 +30,7 @@ class OcrOptions:
     tessdata_dir: str = ""
     tesseract_exe: str = ""
     min_confidence: float = 0.0
+    tesseract_timeout: float = 120.0
 
 
 def find_tesseract(explicit: str = "") -> Path:
@@ -171,9 +174,22 @@ def ocr_page(image: Path, opts: OcrOptions, temp_dir: Path, index: int) -> dict[
         "-c",
         "tessedit_create_tsv=1",
     ]
-    proc = run_quiet(cmd)
+    try:
+        proc = run_quiet(cmd, timeout=opts.tesseract_timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise BookError(
+            f"Tesseract не завершил распознавание страницы {image.name} за "
+            f"{opts.tesseract_timeout:g} с. Процесс остановлен по тайм-ауту; причины: "
+            "зависание LSTM-модели, слишком большой или повреждённый скан, нехватка памяти."
+        ) from exc
     if proc.returncode != 0 or not tsv.exists():
-        raise RuntimeError(f"tesseract: {decode_error(proc)}")
+        details = decode_error(proc) or "диагностического вывода нет"
+        missing = "" if tsv.exists() else " Файл результатов TSV не создан."
+        raise BookError(
+            f"Tesseract завершился с кодом {proc.returncode} при распознавании "
+            f"{image.name}.{missing} Причины: отсутствует языковая модель, не подходят "
+            f"параметры распознавания или повреждён исходник. Вывод: {details}"
+        )
     words = _parse_tsv(tsv, opts.min_confidence)
     from PIL import Image
 
@@ -210,12 +226,34 @@ def embed_hidden_text(
         # в папке проекта). Передаём только ASCII-имя, а рабочей папкой процесса
         # делаем уже созданный temp_dir: Windows корректно открывает файл из неё.
         relative_name = txt_path.name
-        proc = run_quiet(
-            [str(djvused), str(page_djvu), "-e", f'select 1; set-txt "{relative_name}"', "-s"],
-            cwd=str(temp_dir),
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"djvused set-txt: {decode_error(proc)}")
+        command = [
+            str(djvused),
+            str(page_djvu),
+            "-e",
+            f'select 1; set-txt "{relative_name}"',
+            "-s",
+        ]
+        last_error = ""
+        last_exc: BaseException | None = None
+        for attempt in range(1, 3):
+            try:
+                proc = run_quiet(command, cwd=str(temp_dir), timeout=20.0)
+            except subprocess.TimeoutExpired as exc:
+                last_exc = exc
+                last_error = f"попытка {attempt} не ответила за 20 с, процесс остановлен"
+                continue
+            if proc.returncode == 0:
+                return
+            last_exc = None
+            last_error = (
+                f"попытка {attempt}: код {proc.returncode}, "
+                f"{decode_error(proc) or 'вывод утилиты пуст'}"
+            )
+        raise BookError(
+            f"djvused не смог записать скрытый текст OCR в {page_djvu.name} после двух "
+            "попыток. Возможные причины: зависание утилиты при записи текста, блокировка "
+            f"файла другой программой или повреждённая страница. Последняя ошибка: {last_error}"
+        ) from last_exc
     finally:
         try:
             txt_path.unlink(missing_ok=True)

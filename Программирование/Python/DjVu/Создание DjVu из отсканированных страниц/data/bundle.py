@@ -5,10 +5,12 @@ from __future__ import annotations
 import csv
 import os
 import re
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
 
+from .errors import BookError
 from .tools import decode_error, run_quiet
 
 
@@ -17,10 +19,22 @@ def bundle_pages(djvm: Path, pages_dir: Path, page_names: list[str], output: Pat
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.parent / f"._data_{uuid.uuid4().hex}.tmp.djvu"
     try:
-        proc = run_quiet([str(djvm), "-c", str(tmp), *page_names], cwd=str(pages_dir))
+        try:
+            proc = run_quiet(
+                [str(djvm), "-c", str(tmp), *page_names], cwd=str(pages_dir), timeout=600.0
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise BookError(
+                f"djvm не завершил сборку {len(page_names)} страниц за 600 с. Процесс "
+                "остановлен по тайм-ауту; причины: повреждённая постраничная страница, "
+                "нехватка памяти или зависание утилиты."
+            ) from exc
         if proc.returncode != 0 or not tmp.exists():
-            raise RuntimeError(
-                f"djvm не смог собрать документ (код {proc.returncode}): {decode_error(proc)}"
+            details = decode_error(proc) or "диагностического вывода нет"
+            raise BookError(
+                f"djvm не смог собрать документ из {len(page_names)} страниц, код "
+                f"{proc.returncode}. Причины: нехватка памяти, несовместимые постраничные "
+                f"файлы или отсутствует страница. Вывод утилиты: {details}"
             )
         os.replace(tmp, output)
     finally:
@@ -34,7 +48,10 @@ def bundle_pages(djvm: Path, pages_dir: Path, page_names: list[str], output: Pat
 def count_djvu_pages(djvused: Path | None, output: Path) -> int | None:
     if djvused is None or not djvused.exists():
         return None
-    proc = run_quiet([str(djvused), str(output), "-e", "n"])
+    try:
+        proc = run_quiet([str(djvused), str(output), "-e", "n"], timeout=30.0)
+    except subprocess.TimeoutExpired:
+        return None
     if proc.returncode != 0:
         return None
     match = re.search(rb"\d+", proc.stdout)

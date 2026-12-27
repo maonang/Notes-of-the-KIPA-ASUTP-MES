@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from .bundle import bundle_pages, count_djvu_pages, summarize_codecs, write_report
 from .codec import CodecOptions, encode_page
+from .errors import StageError, describe_exception, format_exception_block
 from .grouping import resolve_page_options
 from .images import find_pages, probe_image
 from .ocr import OcrOptions, embed_hidden_text, ocr_page
@@ -36,18 +37,33 @@ def process_one(
     plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Закодировать страницу и, если включено, добавить OCR-слой."""
-    opts = resolve_page_options(opts, plan, src.name)
-    rec = encode_page(index, src, pages_dir, temp_dir, tools, opts)
+    try:
+        opts = resolve_page_options(opts, plan, src.name)
+    except Exception as exc:
+        raise StageError("Подготовка параметров страницы", src.name) from exc
+    try:
+        rec = encode_page(index, src, pages_dir, temp_dir, tools, opts)
+    except Exception as exc:
+        raise StageError("Кодирование изображения", f"страница {index}, {src.name}") from exc
     rec["ocr"] = "no"
     if ocr_opts.enabled:
-        result = ocr_page(src, ocr_opts, temp_dir, index)
-        embed_hidden_text(
-            tools["djvused"], pages_dir / rec["page_file"], result["hidden"], temp_dir, index
-        )
+        try:
+            result = ocr_page(src, ocr_opts, temp_dir, index)
+        except Exception as exc:
+            raise StageError("Распознавание текста Tesseract", f"{src.name}") from exc
+        try:
+            embed_hidden_text(
+                tools["djvused"], pages_dir / rec["page_file"], result["hidden"], temp_dir, index
+            )
+        except Exception as exc:
+            raise StageError("Запись скрытого текста OCR", f"{rec['page_file']}") from exc
         rec["ocr"] = "yes"
         rec["_ocr_text"] = result["text"]
         rec["_ocr_words"] = result["words"]
-        rec["bytes"] = (pages_dir / rec["page_file"]).stat().st_size
+        try:
+            rec["bytes"] = (pages_dir / rec["page_file"]).stat().st_size
+        except OSError as exc:
+            raise StageError("Чтение размера страницы после OCR", rec["page_file"]) from exc
     return rec
 
 
@@ -96,17 +112,39 @@ def run_pipeline(
 ) -> int:
     """Полный цикл: страницы → постраничные DjVu → единый файл → проверка."""
     if not input_path.exists():
-        printer(f"ОШИБКА: нет исходных данных: {input_path}")
+        printer(
+            f"ОШИБКА ВХОДНЫХ ДАННЫХ: путь {input_path} не существует. Проверьте папку "
+            "или файл-изображение; возможно, съёмный диск отключён или папка перемещена."
+        )
         return 2
-    files = find_pages(input_path, limit)
+    try:
+        files = find_pages(input_path, limit)
+    except OSError as exc:
+        printer("ОШИБКА ЧТЕНИЯ ПАПКИ ИСХОДНИКОВ:")
+        for line in format_exception_block(exc):
+            printer(line)
+        return 2
     if not files:
-        printer(f"В входных данных нет изображений: {input_path}")
+        printer(
+            f"ОШИБКА ВХОДНЫХ ДАННЫХ: в {input_path} нет поддерживаемых изображений. "
+            "Ожидаются TIFF, PNG, JPEG, BMP, WebP, PPM, PGM или PBM."
+        )
         return 1
     if output.exists() and not overwrite and not dry_run:
-        printer(f"ОШИБКА: итоговый файл уже существует: {output}")
-        printer("Укажите другое имя или добавьте --overwrite.")
+        printer(
+            f"ОШИБКА ФАЙЛА РЕЗУЛЬТАТА: {output} уже существует. Укажите другое имя "
+            "книги или разрешите перезапись в окне программы."
+        )
         return 2
-    infos = [(f, probe_image(f, opts.default_dpi)) for f in files]
+    infos: list[tuple[Path, dict[str, Any]]] = []
+    for source_file in files:
+        try:
+            infos.append((source_file, probe_image(source_file, opts.default_dpi)))
+        except Exception as exc:
+            printer(f"ОШИБКА ЧТЕНИЯ ИСХОДНОГО ИЗОБРАЖЕНИЯ {source_file.name}:")
+            for line in format_exception_block(exc):
+                printer(line)
+            return 2
     total_in = sum(f.stat().st_size for f in files)
     printer(f"Входные данные      : {input_path}")
     printer(f"Итоговый файл       : {output}")
@@ -141,15 +179,20 @@ def run_pipeline(
                 f"{info['mode']} dpi={info['dpi']} → {actual}"
             )
         return 0
-    pages_dir.mkdir(parents=True, exist_ok=True)
     runtime_root = PROJECT_ROOT / ".runtime_tmp"
-    runtime_root.mkdir(parents=True, exist_ok=True)
-    temp_dir = Path(tempfile.mkdtemp(prefix="book_", dir=runtime_root))
+    try:
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="book_", dir=runtime_root))
+    except OSError as exc:
+        for line in format_exception_block(exc, headline="ОШИБКА ПОДГОТОВКИ РАБОЧИХ ПАПОК:"):
+            printer(line)
+        return 2
     workers = max(1, min(workers if workers > 0 else (os.cpu_count() or 1), len(files)))
     printer(f"Потоков              : {workers}")
     printer("Кодирование...")
     records: list[dict[str, Any]] = []
-    errors: list[str] = []
+    errors: list[tuple[str, BaseException]] = []
     started = time.perf_counter()
     try:
         if workers == 1:
@@ -157,8 +200,8 @@ def run_pipeline(
                 try:
                     rec = process_one(i, f, pages_dir, temp_dir, tools, opts, ocr_opts, plan)
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"{f.name}: {exc}")
-                    printer(f"  [{i}/{len(files)}] {f.name} ОШИБКА: {exc}")
+                    errors.append((f.name, exc))
+                    printer(f"  [{i}/{len(files)}] {f.name} ОШИБКА: {describe_exception(exc)}")
                     continue
                 records.append(rec)
                 printer(
@@ -180,8 +223,10 @@ def run_pipeline(
                     try:
                         rec = fut.result()
                     except Exception as exc:  # noqa: BLE001
-                        errors.append(f"{f.name}: {exc}")
-                        printer(f"  [{done}/{len(files)}] {f.name} ОШИБКА: {exc}")
+                        errors.append((f.name, exc))
+                        printer(
+                            f"  [{done}/{len(files)}] {f.name} ОШИБКА: {describe_exception(exc)}"
+                        )
                         continue
                     records.append(rec)
                     printer(
@@ -197,25 +242,36 @@ def run_pipeline(
                 printer(f"ВНИМАНИЕ: временная папка не пуста: {temp_dir}")
     if errors:
         printer(f"ОШИБКИ кодирования: {len(errors)}")
-        for err in errors:
-            printer("  " + err)
+        for name, exc in errors:
+            for line in format_exception_block(exc, headline=f"Страница {name}:"):
+                printer(line)
         return 1
     records.sort(key=lambda r: r["page"])
     try:
         bundle_pages(tools["djvm"], pages_dir, [r["page_file"] for r in records], output)
     except Exception as exc:  # noqa: BLE001
-        printer(f"ОШИБКА сборки: {exc}")
+        for line in format_exception_block(exc, headline="ОШИБКА СБОРКИ КНИГИ:"):
+            printer(line)
         return 1
     n_pages = count_djvu_pages(tools.get("djvused"), output)
     if n_pages is not None and n_pages != len(records):
-        printer(f"ОШИБКА проверки: в документе {n_pages} страниц, ожидалось {len(records)}")
+        printer(
+            f"ОШИБКА ПРОВЕРКИ КНИГИ: в документе {n_pages} страниц, ожидалось "
+            f"{len(records)}. Возможно, повреждена одна из постраничных страниц; исходные "
+            "файлы и постраничные DjVu сохранены для повторной сборки."
+        )
         return 1
-    out_size = output.stat().st_size
-    if report_path is not None:
-        write_report(report_path, records, opts, output, total_in, out_size)
-    write_size_model(output, input_path, records, opts)
-    if ocr_opts.enabled and ocr_sidecars:
-        write_ocr_sidecars(output, records)
+    try:
+        out_size = output.stat().st_size
+        if report_path is not None:
+            write_report(report_path, records, opts, output, total_in, out_size)
+        write_size_model(output, input_path, records, opts)
+        if ocr_opts.enabled and ocr_sidecars:
+            write_ocr_sidecars(output, records)
+    except Exception as exc:  # noqa: BLE001
+        for line in format_exception_block(exc, headline="ОШИБКА СОХРАНЕНИЯ ОТЧЁТОВ:"):
+            printer(line)
+        return 1
     elapsed = time.perf_counter() - started
     codecs = summarize_codecs(records)
     printer("")

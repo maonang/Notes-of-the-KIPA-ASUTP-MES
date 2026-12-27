@@ -21,7 +21,9 @@ def load_rgb(path: Path) -> np.ndarray:
 
 def render_page(ddjvu: Path, src_djvu: Path, out_ppm: Path, page: int = 1) -> None:
     """Декодировать страницу DjVu в PPM через ddjvu."""
-    proc = run_quiet([str(ddjvu), "-format=ppm", f"-page={page}", str(src_djvu), str(out_ppm)])
+    proc = run_quiet(
+        [str(ddjvu), "-format=ppm", f"-page={page}", str(src_djvu), str(out_ppm)], timeout=30.0
+    )
     if proc.returncode != 0:
         raise RuntimeError(f"ddjvu: {decode_error(proc)}")
 

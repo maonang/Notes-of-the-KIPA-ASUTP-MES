@@ -25,6 +25,8 @@
   "ocr_lang": "rus+eng",
   "preview_page": "0005.tif",
   "preview_zoom": 1.0,
+  "window_width": 1280,
+  "window_height": 920,
   "groups": {},
   "page_groups": {}
 }

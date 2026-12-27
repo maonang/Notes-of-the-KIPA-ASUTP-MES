@@ -26,6 +26,7 @@ else:
     _CTK_ERROR = None
 
 from ..codec import CodecOptions
+from ..errors import format_exception_block
 from ..estimator import estimate_total, find_model, load_models
 from ..group_presets import load_preset, merge_groups, save_preset
 from ..grouping import GROUP_TEMPLATES, autotune, resolve_page_options
@@ -35,7 +36,7 @@ from ..profiles import CHROMA_DESCRIPTIONS, PRESET_DESCRIPTIONS, PRESET_SLICE, P
 from ..settings import ACTIVE_PLAN_PATH, load_settings, reset_user_settings, save_user_settings
 from ..tools import find_djvulibre
 from . import theme as th
-from .preview import PreviewResult, render_preview
+from .preview import CachedPreview, PreviewResult, pack_preview, render_preview, unpack_preview
 from .widgets import StableCTkScrollbar, Tooltip, replace_scrollbar
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent.parent
@@ -92,8 +93,8 @@ OUTPUT_MODE_BY_UI = {label: key for label, key in OUTPUT_MODE_UI}
 OUTPUT_MODE_LABEL = {key: label for label, key in OUTPUT_MODE_UI}
 GROUP_FILTER_ALL = "Все страницы"
 GROUP_FILTER_NONE = "Без группы (общие параметры)"
-COLOR_FILTER_PRESENT = "◆ Цветные фрагменты: есть"
-COLOR_FILTER_ABSENT = "◇ Цветные фрагменты: нет"
+COLOR_FILTER_PRESENT = "Цветные фрагменты > 0%"
+COLOR_FILTER_ABSENT = "Цветные фрагменты = 0%"
 COLOR_FILTER_PERCENT = "↕ По проценту цвета"
 STANDARD_FLAG_TITLE = {
     "color": "Цвет",
@@ -128,6 +129,15 @@ class DjvuGui:
         self.settings = load_settings()
         self.groups: dict[str, dict[str, Any]] = copy.deepcopy(self.settings.get("groups", {}))
         self.page_groups: dict[str, str] = copy.deepcopy(self.settings.get("page_groups", {}))
+        try:
+            self.window_width = max(th.WINDOW_MIN[0], int(self.settings.get("window_width", 1280)))
+        except (TypeError, ValueError):
+            self.window_width = th.WINDOW_SIZE[0]
+        try:
+            self.window_height = max(th.WINDOW_MIN[1], int(self.settings.get("window_height", 920)))
+        except (TypeError, ValueError):
+            self.window_height = th.WINDOW_SIZE[1]
+        self.window_size_after: str | None = None
         self.preview_zoom = float(self.settings.get("preview_zoom", 1.0) or 1.0)
         self.preview_cx = 0.5
         self.preview_cy = 0.5
@@ -136,12 +146,15 @@ class DjvuGui:
         self._preview_layout = (self.preview_w, self.preview_h)
         self._panel_target_w = 470
         self._preview_layout_ready = False
+        self._preview_geometry_busy = False
+        self._preview_hint_wrap = 395
+        self._group_height_after: str | None = None
+        self._group_list_height = 0
         self.full_original: Any = None
         self.full_decoded: Any = None
         self.color_features: dict[str, dict[str, float]] = {}
         self.color_futures: dict[str, Any] = {}
         self.color_generation = 0
-        self.color_filter_after: str | None = None
         self._last_preview_source = ""
         self._zoom_drag: tuple[int, int, float, float] | None = None
         self.autotune_future: Any = None
@@ -151,11 +164,21 @@ class DjvuGui:
         self.pages: dict[str, Path] = {}
         self.tools: dict[str, Path] | None = None
         self.preview_executor = ThreadPoolExecutor(max_workers=1)
+        self.prefetch_executor = ThreadPoolExecutor(max_workers=2)
         self.autotune_executor = ThreadPoolExecutor(max_workers=1)
         self.color_executor = ThreadPoolExecutor(max_workers=4)
         self.preview_future: Any = None
         self.preview_gen = 0
         self.preview_after: str | None = None
+        self._preview_cache: dict[str, PreviewResult | CachedPreview] = {}
+        self._preview_signature = ""
+        self._prefetch_signature = ""
+        self._prefetch_done_signature = ""
+        self._prefetch_generation = 0
+        self._prefetch_futures: dict[str, Any] = {}
+        self._preview_is_prefetched = False
+        self._preview_full_pending = False
+        self._last_error_note = ""
         self.input_after: str | None = None
         self._img_original: Any = None
         self._img_decoded: Any = None
@@ -233,16 +256,40 @@ class DjvuGui:
 
     def _configure_root(self) -> None:
         self.root.title(th.WINDOW_TITLE)
-        w, h = th.WINDOW_SIZE
+        w, h = self.window_width, self.window_height
         try:
             sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            try:
+                from customtkinter.windows.widgets.scaling import ScalingTracker
+
+                scale = float(ScalingTracker.get_widget_scaling(self.root))
+            except Exception:  # noqa: BLE001
+                scale = 1.0
+            sw, sh = int(sw / max(scale, 0.1)), int(sh / max(scale, 0.1))
+            w = min(w, max(th.WINDOW_MIN[0], sw))
+            h = min(h, max(th.WINDOW_MIN[1], sh))
+            self.window_width, self.window_height = w, h
             x, y = max(0, (sw - w) // 2), max(0, (sh - h) // 2 - 20)
             self.root.geometry(f"{w}x{h}+{x}+{y}")
         except Exception:  # noqa: BLE001
+            self.window_width, self.window_height = w, h
             self.root.geometry(f"{w}x{h}")
         self.root.minsize(*th.WINDOW_MIN)
         self.root.configure(fg_color=th.BG)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.report_callback_exception = self._report_callback_exception
+
+    def _report_callback_exception(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Записать неожиданную ошибку интерфейса в журнал вместо тихого вывода Tk."""
+        try:
+            value = exc.with_traceback(tb) if isinstance(exc, BaseException) else exc
+            block = format_exception_block(value, headline="ВНУТРЕННЯЯ ОШИБКА ИНТЕРФЕЙСА:")
+            if hasattr(self, "log"):
+                for line in block:
+                    self._append_log(line)
+            self._set_status("Внутренняя ошибка интерфейса; подробности в журнале", th.RED)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _apply_dark_titlebar(self) -> None:
         if os.name != "nt":
@@ -413,7 +460,7 @@ class DjvuGui:
             segmented_button_unselected_hover_color="#223a55",
             text_color=th.TEXT,
             anchor="w",
-            command=lambda: None,
+            command=self._on_tab_changed,
         )
         self.tabview.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
         self.tab_main = self.tabview.add("  Основное  ")
@@ -747,8 +794,6 @@ class DjvuGui:
         self.group_select_var = tk.StringVar(value=self.BASE_GROUP_LABEL)
         self.move_target_var = tk.StringVar(value="")
         self.group_filter_var = tk.StringVar(value=GROUP_FILTER_ALL)
-        self.color_min_var = tk.StringVar(value="")
-        self.color_max_var = tk.StringVar(value="")
         self.custom_target_var = tk.StringVar(value="")
         self.group_codec_var = tk.StringVar(value="auto")
         self.group_slice_var = tk.StringVar(value="100")
@@ -812,31 +857,15 @@ class DjvuGui:
             filter_row,
             self.group_filter_var,
             [GROUP_FILTER_ALL],
-            width=230,
+            width=360,
             command=lambda _v: self._on_group_filter_changed(),
         )
         self.group_filter_combo.pack(side="left", padx=(6, 8))
-        self._label(filter_row, "Цвет от").pack(side="left")
-        self.color_min_entry = self._entry(
-            filter_row, self.color_min_var, width=54, placeholder_text="0"
-        )
-        self.color_min_entry.pack(side="left", padx=(4, 4))
-        self._label(filter_row, "до").pack(side="left")
-        self.color_max_entry = self._entry(
-            filter_row, self.color_max_var, width=54, placeholder_text="100"
-        )
-        self.color_max_entry.pack(side="left", padx=(4, 4))
-        self._label(filter_row, "%").pack(side="left")
         self.group_filter_tip = self._tip(
-            [
-                self.group_filter_label,
-                self.group_filter_combo,
-                self.color_min_entry,
-                self.color_max_entry,
-            ],
+            [self.group_filter_label, self.group_filter_combo],
             "Групповые варианты показывают все страницы или выбранную группу в порядке имён. "
-            "Варианты с цветными фрагментами и процентом сортируют список по доле цвета по "
-            "убыванию. Поля «Цвет от» и «до» ограничивают долю цветных пикселей в процентах.",
+            "Цветные варианты показывают страницы с ненулевым или нулевым процентом и сортируют "
+            "список по доле цвета по убыванию.",
         )
         target_row = ctk.CTkFrame(pl, fg_color="transparent")
         target_row.pack(fill="x", pady=(0, 6))
@@ -920,7 +949,10 @@ class DjvuGui:
         )
         style.map("Djvu.Treeview.Heading", background=[("active", "#1e3550")])
         list_frame = ctk.CTkFrame(pl, fg_color=th.INPUT, corner_radius=8)
-        list_frame.pack(fill="both", expand=True)
+        self.group_list_frame = list_frame
+        list_frame.pack_propagate(False)
+        list_frame.configure(height=200)
+        list_frame.pack(fill="x")
         self.group_table = ttk.Treeview(
             list_frame,
             columns=("page", "group", "color"),
@@ -955,18 +987,97 @@ class DjvuGui:
         )
 
     def _build_log_tab(self) -> None:
-        self.tab_log.grid_rowconfigure(1, weight=1)
+        self.tab_log.grid_rowconfigure(1, weight=3)
+        self.tab_log.grid_rowconfigure(3, weight=1)
         self.tab_log.grid_columnconfigure(0, weight=1)
+        self.log_caption_label = ctk.CTkLabel(
+            self.tab_log,
+            text="Обработка страниц: ожидание запуска",
+            font=self.f_body,
+            text_color=th.CYAN,
+            height=24,
+            anchor="w",
+        )
+        self.log_caption_label.grid(row=0, column=0, sticky="w", padx=12, pady=(8, 4))
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Journal.Treeview",
+            background=th.LOG_BG,
+            fieldbackground=th.LOG_BG,
+            foreground="#d7e3f2",
+            borderwidth=0,
+            relief="flat",
+            rowheight=28,
+            font=("Segoe UI", 11),
+        )
+        style.map(
+            "Journal.Treeview",
+            background=[("selected", "#1c3554")],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "Journal.Treeview.Heading",
+            background="#16263b",
+            foreground=th.CYAN,
+            borderwidth=0,
+            relief="flat",
+            padding=(6, 6),
+            font=("Segoe UI", 11, "bold"),
+        )
+        style.map("Journal.Treeview.Heading", background=[("active", "#1e3550")])
+        table_frame = ctk.CTkFrame(
+            self.tab_log,
+            fg_color=th.LOG_BG,
+            corner_radius=10,
+            border_width=1,
+            border_color=th.BORDER,
+        )
+        table_frame.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 4))
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
+        self.page_table = ttk.Treeview(
+            table_frame,
+            columns=("number", "page", "status", "codec", "size", "time"),
+            show="headings",
+            height=10,
+            selectmode="none",
+            style="Journal.Treeview",
+        )
+        for column, title, width, anchor, stretch in (
+            ("number", "№ стр.", 58, "center", False),
+            ("page", "Страница", 210, "w", True),
+            ("status", "Статус", 78, "w", False),
+            ("codec", "Кодек", 74, "w", False),
+            ("size", "Размер", 96, "e", False),
+            ("time", "Время", 82, "e", False),
+        ):
+            self.page_table.heading(column, text=title, anchor=anchor)
+            self.page_table.column(column, width=width, minwidth=44, anchor=anchor, stretch=stretch)
+        self.page_table.tag_configure("error", foreground=th.RED)
+        self.page_table.grid(row=0, column=0, sticky="nsew", padx=(6, 0), pady=4)
+        page_scroll = StableCTkScrollbar(
+            table_frame,
+            command=self.page_table.yview,
+            button_color="#2b405c",
+            button_hover_color="#3d5a80",
+        )
+        page_scroll.grid(row=0, column=1, sticky="ns", padx=2, pady=4)
+        self.page_table.configure(yscrollcommand=page_scroll.set)
         ctk.CTkLabel(
             self.tab_log,
-            text="Команда запуска, ход кодирования и ошибки:",
+            text="Команда запуска, итоги и сообщения:",
             font=self.f_small,
             text_color=th.MUTED,
             height=20,
-        ).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 3))
+            anchor="w",
+        ).grid(row=2, column=0, sticky="w", padx=12, pady=(4, 2))
         self.log = ctk.CTkTextbox(
             self.tab_log,
-            height=300,
+            height=110,
             corner_radius=10,
             border_width=1,
             border_color=th.BORDER,
@@ -978,7 +1089,7 @@ class DjvuGui:
             scrollbar_button_hover_color="#3d5a80",
             border_spacing=8,
         )
-        self.log.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 10))
+        self.log.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 10))
         self._append_log("● Готово к работе. Выберите страницу справа и настройте параметры.")
 
     def _build_preview(self, body: Any) -> None:
@@ -1271,6 +1382,8 @@ class DjvuGui:
                 sequence, lambda event, step=delta: self._on_page_nav_key(event, step), add="+"
             )
         self.root.bind_all("<Control-a>", self._on_select_all_key, add="+")
+        self.root.bind_all("<Return>", self._on_move_enter_key, add="+")
+        self.root.bind_all("<KP_Enter>", self._on_move_enter_key, add="+")
 
     def _focus_blocks_navigation(self) -> bool:
         try:
@@ -1305,6 +1418,24 @@ class DjvuGui:
         self.group_table.focus_set()
         return "break"
 
+    def _on_move_enter_key(self, _event: Any = None) -> str | None:
+        if self.tabview.get().strip() != "Группы страниц":
+            return None
+        if self._focus_blocks_navigation():
+            return None
+        names = self._selected_group_page_names()
+        if not names:
+            current = self.preview_page_var.get()
+            if current not in self.pages:
+                return "break"
+            names = [current]
+            if current in self._group_page_labels:
+                self.group_table.selection_set(current)
+                self.group_table.focus(current)
+                self.group_table.see(current)
+        self._move_pages_to_target(names)
+        return "break"
+
     def _on_select_all_key(self, _event: Any = None) -> str | None:
         if self.tabview.get().strip() != "Группы страниц":
             return None
@@ -1334,8 +1465,6 @@ class DjvuGui:
             var.trace_add("write", lambda *_a: self._schedule_preview())
         self.input_var.trace_add("write", lambda *_a: self._schedule_input_reload())
         self.output_name_var.trace_add("write", lambda *_a: self._refresh_output_path())
-        for var in (self.color_min_var, self.color_max_var):
-            var.trace_add("write", lambda *_a: self._schedule_color_filter())
         self.ocr_var.trace_add("write", lambda *_a: self._schedule_preview())
         self._on_codec_change()
         self._refresh_mode_state()
@@ -1373,6 +1502,7 @@ class DjvuGui:
         if not self._ready:
             return
         self.input_after = None
+        self._invalidate_preview_cache()
         self._refresh_output_path()
         text = self.input_var.get().strip()
         try:
@@ -1449,26 +1579,23 @@ class DjvuGui:
         percent = self._color_percent(name)
         if percent is None:
             return "Анализ…"
-        features = self.color_features.get(name, {})
-        value = self._format_color_percent(percent)
-        if features.get("color_present", 0.0) >= 0.5:
-            return f"◆ Есть · {value}"
-        return f"◇ Нет · {value}"
+        return self._format_color_percent(percent)
 
     def _format_color_percent(self, percent: float) -> str:
-        if percent == 0:
+        if percent <= 0:
             return "0%"
-        if percent < 0.1:
-            return f"{percent:.3f}".replace(".", ",") + "%"
-        return f"{percent:.2f}".replace(".", ",") + "%"
+        if percent < 0.001:
+            digits = 5
+        elif percent < 0.1:
+            digits = 4
+        else:
+            digits = 2
+        return f"{percent:.{digits}f}".replace(".", ",") + "%"
 
     # ------------------------------------------------------- settings JSON
     def _collect_settings(self) -> dict[str, Any]:
         return {
             "version": 1,
-            "input": self.input_var.get().strip(),
-            "output_mode": OUTPUT_MODE_BY_UI.get(self.output_mode_var.get(), "program"),
-            "output_name": self.output_name_var.get().strip(),
             "codec": CODEC_BY_UI.get(self.codec_var.get(), "auto"),
             "preset": PRESET_BY_UI.get(self.preset_var.get(), "balanced"),
             "slice": int(round(float(self.slice_var.get()))),
@@ -1491,6 +1618,8 @@ class DjvuGui:
             "ocr_lang": OCR_LANG_BY_UI.get(self.ocr_lang_var.get(), "rus+eng"),
             "preview_page": self.preview_page_var.get(),
             "preview_zoom": round(float(self.zoom_var.get()), 2),
+            "window_width": int(self.window_width),
+            "window_height": int(self.window_height),
             "groups": copy.deepcopy(self.groups),
             "page_groups": copy.deepcopy(self.page_groups),
         }
@@ -1666,32 +1795,7 @@ class DjvuGui:
             self.custom_target_var.set("")
             if self.custom_target_frame.winfo_manager():
                 self.custom_target_frame.pack_forget()
-
-    def _schedule_color_filter(self) -> None:
-        if not self._ready:
-            return
-        if self.color_filter_after is not None:
-            try:
-                self.root.after_cancel(self.color_filter_after)
-            except Exception:  # noqa: BLE001
-                pass
-        self.color_filter_after = self.root.after(250, self._apply_color_range_filter)
-
-    def _apply_color_range_filter(self) -> None:
-        self.color_filter_after = None
-        self._refresh_groups_ui(schedule=False, focus_list=False)
-
-    def _color_percent_bounds(self) -> tuple[float | None, float | None]:
-        def parse(var: tk.StringVar) -> float | None:
-            text = var.get().strip().replace(",", ".")
-            if not text:
-                return None
-            try:
-                return max(0.0, min(100.0, float(text)))
-            except ValueError:
-                return None
-
-        return parse(self.color_min_var), parse(self.color_max_var)
+        self._schedule_group_table_height(180)
 
     def _filtered_group_pages(self) -> list[str]:
         value = self.group_filter_var.get()
@@ -1718,16 +1822,6 @@ class DjvuGui:
                 ]
             else:
                 names = [name for name in self.pages if self.page_groups.get(name) == gid]
-        low, high = self._color_percent_bounds()
-        if low is not None or high is not None:
-            filtered = []
-            for name in names:
-                percent = self._color_percent(name)
-                if percent is None:
-                    filtered.append(name)
-                elif (low is None or percent >= low) and (high is None or percent <= high):
-                    filtered.append(name)
-            names = filtered
         if color_mode:
             names.sort(
                 key=lambda name: (
@@ -1740,6 +1834,43 @@ class DjvuGui:
 
     def _on_group_filter_changed(self) -> None:
         self._refresh_groups_ui(schedule=False, focus_list=True)
+
+    def _on_tab_changed(self) -> None:
+        self._schedule_group_table_height(150)
+
+    def _schedule_group_table_height(self, delay: int = 120) -> None:
+        if not self._ready:
+            return
+        if self._group_height_after is not None:
+            try:
+                self.root.after_cancel(self._group_height_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self._group_height_after = self.root.after(delay, self._update_group_table_height)
+
+    def _update_group_table_height(self) -> None:
+        self._group_height_after = None
+        if not self._ready or not hasattr(self, "group_table"):
+            return
+        if self.tabview.get().strip() != "Группы страниц":
+            return
+        if not self.group_table.winfo_ismapped():
+            self._schedule_group_table_height(150)
+            return
+        try:
+            from customtkinter.windows.widgets.scaling import ScalingTracker
+
+            scaling = float(ScalingTracker.get_widget_scaling(self.group_table))
+        except Exception:  # noqa: BLE001
+            scaling = 1.0
+        top = self.group_table.winfo_rooty()
+        bottom = self.tab_groups.winfo_rooty() + self.tab_groups.winfo_height()
+        tree_height = max(120, bottom - top - 12)
+        logical_height = max(86, int(round((tree_height + 8) / max(scaling, 0.1))))
+        if logical_height == self._group_list_height:
+            return
+        self._group_list_height = logical_height
+        self.group_list_frame.configure(height=logical_height)
 
     def _refresh_groups_ui(
         self, schedule: bool = False, keep_view: bool = False, focus_list: bool = False
@@ -1809,6 +1940,7 @@ class DjvuGui:
             )
         if schedule:
             self._schedule_preview()
+        self._schedule_group_table_height()
 
     def _set_group_edit_state(self, enabled: bool) -> None:
         state = "normal" if enabled else "disabled"
@@ -1974,6 +2106,9 @@ class DjvuGui:
                 parent=self.root,
             )
             return
+        self._move_pages_to_target(names)
+
+    def _move_pages_to_target(self, names: list[str]) -> None:
         mapping = self._group_label_map()
         gid = mapping.get(self.move_target_var.get())
         if not gid or gid not in self.groups:
@@ -2346,7 +2481,129 @@ class DjvuGui:
             color_threshold=color,
         )
 
-    def _launch_preview(self) -> None:
+    def _preview_signature_for(self, base: CodecOptions) -> str:
+        return repr((base, self.groups, self.page_groups))
+
+    def _invalidate_preview_cache(self) -> None:
+        self._preview_cache.clear()
+        self._preview_signature = ""
+        self._prefetch_generation += 1
+        for future in self._prefetch_futures.values():
+            future.cancel()
+        self._prefetch_futures = {}
+        self._prefetch_signature = ""
+        self._prefetch_done_signature = ""
+        self._preview_full_pending = False
+
+    def _prefetch_one(
+        self,
+        generation: int,
+        signature: str,
+        src: Path,
+        opts: CodecOptions,
+        tools: dict[str, Path],
+    ) -> tuple[int, str, str, CachedPreview | None]:
+        try:
+            result = render_preview(src, opts, tools)
+            if result.error or result.original is None or result.decoded is None:
+                return generation, signature, src.name, None
+            return generation, signature, src.name, pack_preview(result)
+        except Exception:  # noqa: BLE001
+            return generation, signature, src.name, None
+
+    def _start_prefetch(self, base_opts: CodecOptions, signature: str) -> None:
+        self._prefetch_signature = signature
+        self._prefetch_done_signature = ""
+        self._prefetch_generation += 1
+        generation = self._prefetch_generation
+        for future in self._prefetch_futures.values():
+            future.cancel()
+        self._prefetch_futures = {}
+        names = list(self.pages)
+        if not names:
+            self._prefetch_done_signature = signature
+            return
+        current = self.preview_page_var.get()
+        try:
+            center = names.index(current)
+        except ValueError:
+            center = 0
+        order: list[str] = []
+        for distance in range(1, len(names) + 1):
+            forward = center + distance
+            backward = center - distance
+            if forward < len(names):
+                order.append(names[forward])
+            if backward >= 0:
+                order.append(names[backward])
+        plan = {"groups": self.groups, "pages": self.page_groups}
+        for name in order:
+            if name in self._preview_cache:
+                continue
+            src = self.pages.get(name)
+            if src is None:
+                continue
+            try:
+                opts = resolve_page_options(base_opts, plan, name)
+            except (TypeError, ValueError):
+                continue
+            future = self.prefetch_executor.submit(
+                self._prefetch_one, generation, signature, src, opts, self.tools
+            )
+            self._prefetch_futures[name] = future
+        if self._prefetch_futures:
+            self.root.after(180, lambda: self._poll_prefetch(generation))
+        else:
+            self._prefetch_done_signature = signature
+
+    def _ensure_prefetch(self) -> None:
+        if not self._ready or self.tools is None or len(self.pages) < 2:
+            return
+        try:
+            base_opts = self._preview_options()
+        except (TypeError, ValueError):
+            return
+        signature = self._preview_signature_for(base_opts)
+        if signature != self._preview_signature:
+            return
+        if self._prefetch_done_signature == signature:
+            return
+        if self._prefetch_signature == signature and self._prefetch_futures:
+            return
+        self._start_prefetch(base_opts, signature)
+
+    def _poll_prefetch(self, generation: int) -> None:
+        if generation != self._prefetch_generation:
+            return
+        pending = False
+        for name, future in list(self._prefetch_futures.items()):
+            if not future.done():
+                pending = True
+                continue
+            del self._prefetch_futures[name]
+            try:
+                result_generation, signature, source, cached = future.result()
+            except Exception:  # noqa: BLE001
+                continue
+            if (
+                result_generation == self._prefetch_generation
+                and signature == self._preview_signature
+                and cached is not None
+            ):
+                self._preview_cache[source] = cached
+        if pending:
+            self.root.after(150, lambda: self._poll_prefetch(generation))
+            return
+        self._prefetch_futures = {}
+        if self._prefetch_signature == self._preview_signature:
+            self._prefetch_done_signature = self._prefetch_signature
+
+    def _request_full_preview(self, zoom: float) -> None:
+        if zoom <= 1.01 or not self._preview_is_prefetched or self._preview_full_pending:
+            return
+        self._launch_preview(force_full=True)
+
+    def _launch_preview(self, force_full: bool = False) -> None:
         self.preview_after = None
         if not self._ready or self.tools is None:
             return
@@ -2358,15 +2615,32 @@ class DjvuGui:
             return
         try:
             base_opts = self._preview_options()
+            signature = self._preview_signature_for(base_opts)
             opts = resolve_page_options(
                 base_opts, {"groups": self.groups, "pages": self.page_groups}, src.name
             )
         except (ValueError, TypeError) as exc:
             self.preview_status.configure(text=f"Проверьте параметры: {exc}", text_color=th.RED)
             return
+        if signature != self._preview_signature:
+            self._invalidate_preview_cache()
+            self._preview_signature = signature
         self.preview_gen += 1
         gen = self.preview_gen
-        self.preview_status.configure(text="Кодирую выбранную страницу…", text_color=th.YELLOW)
+        cached = None if force_full else self._preview_cache.get(src.name)
+        if cached is not None:
+            self.preview_future = None
+            self._preview_full_pending = False
+            result = cached if isinstance(cached, PreviewResult) else unpack_preview(cached)
+            self._apply_preview(result)
+            return
+        self._preview_full_pending = force_full
+        status_text = (
+            "Уточняю детализацию выбранной страницы…"
+            if force_full
+            else "Кодирую выбранную страницу…"
+        )
+        self.preview_status.configure(text=status_text, text_color=th.YELLOW)
         self.preview_future = self.preview_executor.submit(render_preview, src, opts, self.tools)
         self.root.after(100, lambda: self._poll_preview(gen))
 
@@ -2381,6 +2655,9 @@ class DjvuGui:
             result: PreviewResult = fut.result()
         except Exception as exc:  # noqa: BLE001
             result = PreviewResult(source="", error=str(exc))
+        if not result.error and result.source:
+            self._preview_cache[result.source] = result
+        self._preview_full_pending = False
         self._apply_preview(result)
 
     # ----------------------------------------------- zoom / pan preview
@@ -2394,9 +2671,37 @@ class DjvuGui:
     def _on_root_configure(self, event: Any) -> None:
         if str(getattr(event, "widget", "")) != str(self.root):
             return
-        if not self._preview_layout_ready or not hasattr(self, "preview_panel"):
+        if not self._ready or not hasattr(self, "preview_panel"):
             return
-        self._update_preview_width()
+        try:
+            from customtkinter.windows.widgets.scaling import ScalingTracker
+
+            scaling = float(ScalingTracker.get_widget_scaling(self.preview_panel))
+        except Exception:  # noqa: BLE001
+            scaling = 1.0
+        self.window_width = max(
+            th.WINDOW_MIN[0], int(getattr(event, "width", 0) / max(scaling, 0.1))
+        )
+        self.window_height = max(
+            th.WINDOW_MIN[1], int(getattr(event, "height", 0) / max(scaling, 0.1))
+        )
+        if self._preview_layout_ready:
+            self._update_preview_width()
+        self._schedule_group_table_height(180)
+        self._schedule_window_size_save()
+
+    def _schedule_window_size_save(self) -> None:
+        if self.window_size_after is not None:
+            try:
+                self.root.after_cancel(self.window_size_after)
+            except Exception:  # noqa: BLE001
+                pass
+        self.window_size_after = self.root.after(800, self._save_window_size)
+
+    def _save_window_size(self) -> None:
+        self.window_size_after = None
+        if self._ready:
+            self._save_user_settings(False)
 
     def _update_preview_width(self) -> None:
         try:
@@ -2428,25 +2733,40 @@ class DjvuGui:
         self._apply_preview_geometry(panel_w, panel_h)
 
     def _apply_preview_geometry(self, panel_w: int, panel_h: int) -> None:
-        if panel_w < 360 or panel_h < 360 or not hasattr(self, "orig_holder"):
+        if (
+            self._preview_geometry_busy
+            or panel_w < 360
+            or panel_h < 360
+            or not hasattr(self, "orig_holder")
+        ):
             return
-        self.estimate_hint.configure(wraplength=max(300, panel_w - 64))
         available_w = (panel_w - 54) // 2
         desired_w = max(self.PREVIEW_W, available_w)
         desired_h = int(round(desired_w * self.PREVIEW_H / self.PREVIEW_W))
         max_h = max(self.PREVIEW_H, panel_h - 430)
         new_h = min(desired_h, max_h)
         new_w = max(self.PREVIEW_W, int(round(new_h * self.PREVIEW_W / self.PREVIEW_H)))
-        if (new_w, new_h) == self._preview_layout:
+        layout_changed = (new_w, new_h) != self._preview_layout
+        wrap = max(300, panel_w - 64)
+        wrap_changed = wrap != self._preview_hint_wrap
+        if not layout_changed and not wrap_changed:
             return
-        self.preview_w, self.preview_h = new_w, new_h
-        self._preview_layout = (new_w, new_h)
-        for holder in (self.orig_holder, self.dec_holder):
-            holder.configure(width=new_w, height=new_h)
-        self.v_scroll.configure(height=new_h)
-        self.h_scroll.configure(width=2 * new_w + 4)
-        if self.full_original is not None and self.full_decoded is not None:
-            self._render_zoom()
+        self._preview_geometry_busy = True
+        try:
+            if wrap_changed:
+                self._preview_hint_wrap = wrap
+                self.estimate_hint.configure(wraplength=wrap)
+            if layout_changed:
+                self.preview_w, self.preview_h = new_w, new_h
+                self._preview_layout = (new_w, new_h)
+                for holder in (self.orig_holder, self.dec_holder):
+                    holder.configure(width=new_w, height=new_h)
+                self.v_scroll.configure(height=new_h)
+                self.h_scroll.configure(width=2 * new_w + 4)
+                if self.full_original is not None and self.full_decoded is not None:
+                    self._render_zoom()
+        finally:
+            self._preview_geometry_busy = False
 
     def _zoom_factor(self) -> float:
         try:
@@ -2581,6 +2901,7 @@ class DjvuGui:
 
     def _on_zoom_slider(self, value: float) -> None:
         self.preview_zoom = max(1.0, min(16.0, float(value)))
+        self._request_full_preview(self.preview_zoom)
         self._render_zoom()
 
     def _reset_zoom(self) -> None:
@@ -2619,6 +2940,7 @@ class DjvuGui:
         self.preview_cy = max(0.0, min(1.0, new_cy / h))
         self.zoom_var.set(new_zoom)
         self.preview_zoom = new_zoom
+        self._request_full_preview(new_zoom)
         self._render_zoom()
         return "break"
 
@@ -2653,6 +2975,7 @@ class DjvuGui:
                 text=f"Ошибка предпросмотра: {res.error}", text_color=th.RED
             )
             return
+        self._preview_is_prefetched = res.prefetched
         self.full_original = res.original
         self.full_decoded = res.decoded
         if res.source != self._last_preview_source:
@@ -2673,12 +2996,12 @@ class DjvuGui:
         percent_text = self._format_color_percent(res.color_fill * 100.0)
         if res.color_present:
             self.preview_color_label.configure(
-                text=f"◆ Цветные фрагменты: есть · {percent_text}",
+                text=f"◆ Цветные фрагменты: {percent_text}",
                 text_color="#f472b6",
             )
         else:
             self.preview_color_label.configure(
-                text=f"◇ Цветных фрагментов нет · {percent_text}",
+                text=f"◇ Цветные фрагменты: {percent_text}",
                 text_color=th.MUTED,
             )
         self.preview_size_label.configure(
@@ -2728,9 +3051,15 @@ class DjvuGui:
                     text="Для этой папки ещё нет калибровки размеров. Размер выбранной страницы точен; "
                     f"после первого полного кодирования оценка всей книги станет доступна. Время {res.seconds:.2f} с."
                 )
-        self.preview_status.configure(
-            text=f"Предпросмотр обновлён за {res.seconds:.2f} с", text_color=th.GREEN
-        )
+        if res.prefetched:
+            self.preview_status.configure(
+                text="Предпросмотр из предварительного кэша · готов", text_color=th.GREEN
+            )
+        else:
+            self.preview_status.configure(
+                text=f"Предпросмотр обновлён за {res.seconds:.2f} с", text_color=th.GREEN
+            )
+        self._ensure_prefetch()
 
     # --------------------------------------------------------------- launch
     def _validate_common(self) -> None:
@@ -2824,10 +3153,19 @@ class DjvuGui:
         if self.proc is not None and self.proc.poll() is None:
             return
         self._save_user_settings(False)
+        self._set_log_text("")
+        self._last_error_note = ""
         try:
             args = self._build_worker_args()
         except (ValueError, TypeError) as exc:
-            messagebox.showwarning("Проверьте параметры", str(exc), parent=self.root)
+            self._append_log("ОШИБКА ПРОВЕРКИ ПАРАМЕТРОВ ЗАПУСКА:")
+            for line in format_exception_block(exc):
+                self._append_log(line)
+            self._set_status("Параметры запуска не приняты", th.RED)
+            if not self.silent:
+                messagebox.showwarning(
+                    "Проверьте параметры", "Подробности — на вкладке «Журнал».", parent=self.root
+                )
             return
         output = Path(args[args.index("--output") + 1])
         if output.exists() and not self.overwrite_var.get():
@@ -2841,7 +3179,6 @@ class DjvuGui:
         self._cancelled = False
         self.progress.set(0.0)
         self._set_status("Запуск…", "#93c5fd")
-        self._set_log_text("")
         exe = Path(sys.executable)
         if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").exists():
             exe = exe.with_name("python.exe")
@@ -2870,7 +3207,9 @@ class DjvuGui:
         except Exception as exc:  # noqa: BLE001
             self.proc = None
             self._set_status("Не удалось запустить процесс", th.RED)
-            self._append_log(f"ОШИБКА запуска: {exc}")
+            self._append_log("ОШИБКА ЗАПУСКА ПРОЦЕССА ОБРАБОТКИ:")
+            for line in format_exception_block(exc):
+                self._append_log(line)
             return
         self.q = queue.Queue()
         self.start_btn.configure(state="disabled")
@@ -2908,14 +3247,16 @@ class DjvuGui:
             self.root.after(120, self._poll)
 
     def _handle_line(self, line: str) -> None:
-        self._append_log(line)
         match = re.match(r"^\s*\[\s*(\d+)\s*/\s*(\d+)\s*\]", line)
         if match:
+            self._append_page_progress(line)
             done_i, total_i = int(match.group(1)), int(match.group(2))
             self.progress.set(min(1.0, done_i / max(total_i, 1)))
             self._set_status(f"Кодирование: {done_i} из {total_i}…", "#93c5fd")
-        elif line.strip().startswith(("Проверка djvused", "Многстраничный DjVu")):
-            self._set_status("Сборка и проверка…", "#93c5fd")
+        else:
+            self._append_log(line)
+            if line.strip().startswith(("Проверка djvused", "Многстраничный DjVu")):
+                self._set_status("Сборка и проверка…", "#93c5fd")
 
     def _finish(self, code: int) -> None:
         self.start_btn.configure(state="normal")
@@ -2939,11 +3280,17 @@ class DjvuGui:
                         "DjVu готов", f"{out}\n\nРазмер: {size / 1048576:.2f} МиБ", parent=self.root
                     )
         else:
-            self._set_status(f"Ошибка: процесс завершился с кодом {code}", th.RED)
+            self._set_status(
+                f"Ошибка обработки: процесс завершился с кодом {code}; подробности в журнале",
+                th.RED,
+            )
             self._append_log(f"=== Процесс завершился с кодом {code}. Подробности выше. ===")
             if not self.silent:
+                detail = self._last_error_note or "Причина не была записана обработчиком."
                 messagebox.showerror(
-                    "Ошибка кодирования", "Подробности — на вкладке «Журнал».", parent=self.root
+                    "Ошибка кодирования",
+                    f"{detail}\n\nПолное описание — на вкладке «Журнал».",
+                    parent=self.root,
                 )
         self.proc = None
 
@@ -2972,8 +3319,61 @@ class DjvuGui:
         except Exception as exc:  # noqa: BLE001
             self.tools = None
             self._set_status(f"Не найден движок кодирования DjVuLibre: {exc}", th.RED)
+            if hasattr(self, "log"):
+                for line in format_exception_block(
+                    exc, headline="ОШИБКА ПОИСКА ВСТРОЕННОГО DJVULIBRE:"
+                ):
+                    self._append_log(line)
+
+    def _clear_page_table(self) -> None:
+        if not hasattr(self, "page_table"):
+            return
+        rows = self.page_table.get_children()
+        if rows:
+            self.page_table.delete(*rows)
+        self.log_caption_label.configure(text="Обработка страниц: ожидание запуска")
+
+    def _append_page_progress(self, line: str) -> None:
+        match = re.match(r"^\s*\[\s*(\d+)\s*/\s*(\d+)\s*\]\s+(.+?)\s+(ОШИБКА:\s*.+|→\s+.+)$", line)
+        if not match:
+            self._append_log(line)
+            return
+        number, total = int(match.group(1)), int(match.group(2))
+        page_name, detail = match.group(3).strip(), match.group(4).strip()
+        page_number = number
+        status, codec, size, duration = "Готово", "—", "—", "—"
+        tags: tuple[str, ...] = ()
+        if detail.startswith("ОШИБКА:"):
+            status = detail
+            tags = ("error",)
+            self._append_log(line)
+        else:
+            parsed = re.search(r"\[([^\]]+)\]\s+([\d.,]+)\s+КБ\s+([\d.,]+)\s+с", detail)
+            if parsed:
+                codec = parsed.group(1).upper()
+                size = f"{parsed.group(2)} КБ"
+                duration = f"{parsed.group(3)} с"
+            page_match = re.search(r"page_(\d+)\.djvu", detail)
+            if page_match:
+                page_number = int(page_match.group(1))
+        if page_number == number and self.pages:
+            for index, path in enumerate(self.pages.values(), 1):
+                if path.name == page_name:
+                    page_number = index
+                    break
+        self.page_table.insert(
+            "",
+            "end",
+            values=(page_number, page_name, status, codec, size, duration),
+            tags=tags,
+        )
+        last = self.page_table.get_children()[-1]
+        self.page_table.see(last)
+        self.log_caption_label.configure(text=f"Обработка страниц: {number} из {total}")
 
     def _set_log_text(self, text: str) -> None:
+        if not text:
+            self._clear_page_table()
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         if text:
@@ -2981,6 +3381,12 @@ class DjvuGui:
         self.log.configure(state="disabled")
 
     def _append_log(self, text: str) -> None:
+        if not self._last_error_note:
+            for raw in text.splitlines():
+                stripped = raw.strip()
+                if stripped.startswith(("ОШИБКА", "ОШИБКИ", "КРИТИЧЕСКАЯ ОШИБКА")):
+                    self._last_error_note = stripped[:500]
+                    break
         self.log.configure(state="normal")
         self.log.insert("end", text + "\n")
         self.log.see("end")
@@ -2994,13 +3400,40 @@ class DjvuGui:
         except OSError as exc:
             messagebox.showwarning("Не удалось открыть папку", str(exc), parent=self.root)
             return
+        planned = Path(self.output_var.get())
+        reveal: Path | None = None
+        if self._last_output and self._last_output.is_file():
+            try:
+                if self._last_output.resolve().parent == folder.resolve():
+                    reveal = self._last_output.resolve()
+            except OSError:
+                reveal = None
+        if reveal is None and planned.is_file():
+            reveal = planned
+        if reveal is None:
+            try:
+                books = [
+                    item
+                    for item in folder.iterdir()
+                    if item.is_file() and item.suffix.lower() == ".djvu"
+                ]
+                if books:
+                    reveal = max(books, key=lambda item: item.stat().st_mtime)
+            except OSError:
+                reveal = None
         try:
             if os.name == "nt":
-                try:
-                    os.startfile(str(folder))  # type: ignore[attr-defined]
-                except OSError:
+                if reveal is not None:
+                    command = f'explorer.exe /select,"{os.path.normpath(str(reveal))}"'
                     subprocess.Popen(
-                        ["explorer.exe", str(folder)],
+                        command,
+                        close_fds=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                else:
+                    subprocess.Popen(
+                        ["explorer.exe", os.path.normpath(str(folder))],
                         close_fds=True,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -3027,6 +3460,7 @@ class DjvuGui:
             return
         try:
             self.preview_executor.shutdown(wait=False, cancel_futures=True)
+            self.prefetch_executor.shutdown(wait=False, cancel_futures=True)
             self.autotune_executor.shutdown(wait=False, cancel_futures=True)
             self.color_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
