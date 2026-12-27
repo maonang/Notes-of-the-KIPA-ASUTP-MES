@@ -14,7 +14,7 @@ import threading
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 try:
@@ -89,6 +89,8 @@ OUTPUT_MODE_UI = [
 ]
 OUTPUT_MODE_BY_UI = {label: key for label, key in OUTPUT_MODE_UI}
 OUTPUT_MODE_LABEL = {key: label for label, key in OUTPUT_MODE_UI}
+GROUP_FILTER_ALL = "Все страницы"
+GROUP_FILTER_NONE = "Без группы (общие параметры)"
 GROUP_CODEC_UI = [
     ("auto (JB2/IW44)", "auto"),
     ("iw44 (цветной)", "iw44"),
@@ -702,6 +704,7 @@ class DjvuGui:
         self.autotune_status.pack(fill="x", pady=(2, 0))
         self.group_select_var = tk.StringVar(value=self.BASE_GROUP_LABEL)
         self.move_target_var = tk.StringVar(value=self.BASE_GROUP_LABEL)
+        self.group_filter_var = tk.StringVar(value=GROUP_FILTER_ALL)
         self.group_codec_var = tk.StringVar(value="auto")
         self.group_slice_var = tk.StringVar(value="100")
         self.group_bwthr_var = tk.StringVar(value="200")
@@ -756,57 +759,103 @@ class DjvuGui:
         self.group_save_btn.pack(anchor="w", pady=(6, 0))
 
         _card, pl = self._card(scroll_frame, "Страницы и их группы")
-        list_frame = ctk.CTkFrame(pl, fg_color=th.INPUT, corner_radius=8)
-        list_frame.pack(fill="both", expand=True)
-        self.group_listbox = tk.Listbox(
-            list_frame,
-            height=7,
-            bg=th.INPUT,
-            fg=th.TEXT,
-            selectbackground=th.ACCENT,
-            selectforeground="#ffffff",
-            highlightthickness=0,
-            borderwidth=0,
-            relief="flat",
-            font=("Segoe UI", 10),
-            activestyle="none",
-            exportselection=False,
-            selectmode=tk.EXTENDED,
+        filter_row = ctk.CTkFrame(pl, fg_color="transparent")
+        filter_row.pack(fill="x", pady=(0, 6))
+        self.group_filter_label = self._label(filter_row, "Показать группу:")
+        self.group_filter_label.pack(side="left")
+        self.group_filter_combo = self._combo(
+            filter_row,
+            self.group_filter_var,
+            [GROUP_FILTER_ALL],
+            width=320,
+            command=lambda _v: self._on_group_filter_changed(),
         )
-        self.group_listbox.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
-        scroll = StableCTkScrollbar(
-            list_frame,
-            command=self.group_listbox.yview,
-            button_color="#2b405c",
-            button_hover_color="#3d5a80",
+        self.group_filter_combo.pack(side="left", padx=(8, 0))
+        self.group_filter_tip = self._tip(
+            [self.group_filter_label, self.group_filter_combo],
+            "Фильтр показывает выбранную группу или все страницы. Кнопки и клавиши "
+            "перехода листают только видимые строки таблицы.",
         )
-        scroll.pack(side="right", fill="y", padx=2, pady=4)
-        self.group_listbox.configure(yscrollcommand=scroll.set)
-        self.group_listbox.bind("<Double-Button-1>", self._on_group_page_double_click)
-        self.group_listbox.bind("<Control-a>", self._on_select_all_pages)
         move = ctk.CTkFrame(pl, fg_color="transparent")
-        move.pack(fill="x", pady=(6, 0))
+        move.pack(fill="x", pady=(0, 6))
         self._label(move, "Целевая группа:").pack(side="left")
         self.move_target_combo = self._combo(
             move, self.move_target_var, [self.BASE_GROUP_LABEL], width=260
         )
         self.move_target_combo.pack(side="left", padx=(6, 8))
-        self._button(
+        self.move_selected_btn = self._button(
             move, "Переместить выбранные →", self._move_selected_to_target, width=200
-        ).pack(side="left")
+        )
+        self.move_selected_btn.pack(side="left")
         actions = ctk.CTkFrame(pl, fg_color="transparent")
-        actions.pack(fill="x", pady=(6, 0))
+        actions.pack(fill="x", pady=(0, 6))
         self._button(
             actions, "＋ Новая группа из выбранных…", self._new_group_from_selected, width=290
         ).pack(side="left")
         self._button(
             actions, "Вернуть выбранные в общие", self._reset_selected_to_base, width=260
         ).pack(side="left", padx=(8, 0))
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Djvu.Treeview",
+            background=th.INPUT,
+            fieldbackground=th.INPUT,
+            foreground=th.TEXT,
+            borderwidth=0,
+            relief="flat",
+            rowheight=32,
+            font=("Segoe UI", 13),
+        )
+        style.map(
+            "Djvu.Treeview",
+            background=[("selected", th.ACCENT)],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "Djvu.Treeview.Heading",
+            background="#16263b",
+            foreground=th.CYAN,
+            borderwidth=0,
+            relief="flat",
+            padding=(8, 7),
+            font=("Segoe UI", 13, "bold"),
+        )
+        style.map("Djvu.Treeview.Heading", background=[("active", "#1e3550")])
+        list_frame = ctk.CTkFrame(pl, fg_color=th.INPUT, corner_radius=8)
+        list_frame.pack(fill="both", expand=True)
+        self.group_table = ttk.Treeview(
+            list_frame,
+            columns=("page", "group"),
+            show="headings",
+            height=7,
+            selectmode="extended",
+            style="Djvu.Treeview",
+        )
+        self.group_table.heading("page", text="Страница", anchor="w")
+        self.group_table.heading("group", text="Группа", anchor="w")
+        self.group_table.column("page", width=145, minwidth=120, stretch=False, anchor="w")
+        self.group_table.column("group", width=350, minwidth=220, stretch=True, anchor="w")
+        self.group_table.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
+        scroll = StableCTkScrollbar(
+            list_frame,
+            command=self.group_table.yview,
+            button_color="#2b405c",
+            button_hover_color="#3d5a80",
+        )
+        scroll.pack(side="right", fill="y", padx=2, pady=4)
+        self.group_table.configure(yscrollcommand=scroll.set)
+        self.group_table.bind("<ButtonRelease-1>", self._on_group_table_click, add="+")
+        self.group_table.bind("<Control-a>", self._on_select_all_pages)
         self.groups_list_tip = self._tip(
-            self.group_listbox,
-            "В списке можно выбирать несколько страниц: Ctrl+клик или Shift+клик. "
-            "Двойной клик открывает страницу в живом предпросмотре. "
-            "Названия групп и параметры сохраняются в config/user.json.",
+            self.group_table,
+            "Одиночный клик открывает страницу в живом предпросмотре. Ctrl+клик или "
+            "Shift+клик выбирают несколько строк, Ctrl+A выделяет все. Фильтр ограничивает "
+            "таблицу и переходы кнопками и клавишами направления. Целевая группа и кнопка "
+            "«Переместить выбранные →» находятся над таблицей.",
         )
 
     def _build_log_tab(self) -> None:
@@ -1128,7 +1177,7 @@ class DjvuGui:
             return False
         if widget_class in ("Entry", "TEntry", "TCombobox", "Text", "Spinbox", "TSpinbox"):
             return True
-        return widget_class == "Listbox" and focus is not self.group_listbox
+        return widget_class in ("Listbox", "Treeview") and focus is not self.group_table
 
     def _on_page_nav_key(self, _event: Any, delta: int) -> str | None:
         if self.tabview.get().strip() != "Группы страниц":
@@ -1139,9 +1188,11 @@ class DjvuGui:
         return "break"
 
     def _on_select_all_pages(self, _event: Any = None) -> str:
-        self.group_listbox.selection_set(0, tk.END)
-        self.group_listbox.activate(0)
-        self.group_listbox.focus_set()
+        items = self.group_table.get_children()
+        if items:
+            self.group_table.selection_set(*items)
+            self.group_table.focus(items[0])
+        self.group_table.focus_set()
         return "break"
 
     def _on_select_all_key(self, _event: Any = None) -> str | None:
@@ -1365,21 +1416,33 @@ class DjvuGui:
             return "общие параметры"
         return str(self.groups[gid].get("name", gid))
 
+    def _filtered_group_pages(self) -> list[str]:
+        value = self.group_filter_var.get()
+        if value == GROUP_FILTER_ALL:
+            return list(self.pages)
+        if value == GROUP_FILTER_NONE:
+            gid = "__base__"
+        else:
+            gid = self._group_label_map().get(value)
+        if gid == "__base__":
+            return [name for name in self.pages if self.page_groups.get(name) not in self.groups]
+        if gid in self.groups:
+            return [name for name in self.pages if self.page_groups.get(name) == gid]
+        return list(self.pages)
+
+    def _on_group_filter_changed(self) -> None:
+        self._refresh_groups_ui(schedule=False, focus_list=True)
+
     def _refresh_groups_ui(
         self, schedule: bool = False, keep_view: bool = False, focus_list: bool = False
     ) -> None:
-        if not hasattr(self, "group_listbox"):
+        if not hasattr(self, "group_table"):
             return
-        scroll_top = self.group_listbox.yview()[0] if keep_view else 0.0
-        active_index = -1
-        if keep_view:
-            try:
-                active_index = self.group_listbox.index(tk.ACTIVE)
-            except tk.TclError:
-                active_index = -1
-        had_list_focus = self.root.focus_get() is self.group_listbox
-        labels = list(self._group_label_map().keys())
+        scroll_top = self.group_table.yview()[0] if keep_view else 0.0
+        focused_item = self.group_table.focus() if keep_view else ""
+        had_list_focus = self.root.focus_get() is self.group_table
         mapping = self._group_label_map()
+        labels = list(mapping.keys())
         for combo, var in (
             (self.group_select_combo, self.group_select_var),
             (self.move_target_combo, self.move_target_var),
@@ -1390,27 +1453,34 @@ class DjvuGui:
                 (label for label, gid in mapping.items() if gid == old_gid), self.BASE_GROUP_LABEL
             )
             var.set(new_label)
-        selected_names = {
-            self._group_page_labels[i]
-            for i in self.group_listbox.curselection()
-            if i < len(self._group_page_labels)
-        }
-        self.group_listbox.delete(0, tk.END)
+        filter_labels = [GROUP_FILTER_ALL, GROUP_FILTER_NONE] + [
+            f"{gid}: {group.get('name', gid)}" for gid, group in self.groups.items()
+        ]
+        if self.group_filter_var.get() not in filter_labels:
+            self.group_filter_var.set(GROUP_FILTER_ALL)
+        self.group_filter_combo.configure(values=filter_labels)
+        selected_names = set(self.group_table.selection())
+        children = self.group_table.get_children()
+        if children:
+            self.group_table.delete(*children)
+        visible_names = self._filtered_group_pages()
         self._group_page_labels = []
-        for name in self.pages:
+        for name in visible_names:
             gid = self.page_groups.get(name)
-            gname = self._group_display_name(gid)
-            self.group_listbox.insert(tk.END, f"{name:<12} → {gname}")
+            self.group_table.insert(
+                "", "end", iid=name, values=(name, self._group_display_name(gid))
+            )
             self._group_page_labels.append(name)
-            if name in selected_names:
-                self.group_listbox.selection_set(tk.END)
+        selected_visible = [name for name in visible_names if name in selected_names]
+        if selected_visible:
+            self.group_table.selection_set(*selected_visible)
         if keep_view:
-            self.group_listbox.update_idletasks()
-            self.group_listbox.yview_moveto(scroll_top)
-            if 0 <= active_index < len(self._group_page_labels):
-                self.group_listbox.activate(active_index)
+            self.group_table.update_idletasks()
+            self.group_table.yview_moveto(scroll_top)
+            if focused_item in visible_names:
+                self.group_table.focus(focused_item)
         if focus_list or had_list_focus:
-            self.group_listbox.focus_set()
+            self.group_table.focus_set()
         self._on_group_selected()
         assigned = sum(1 for name in self.pages if self.page_groups.get(name) in self.groups)
         if self.groups:
@@ -1521,11 +1591,8 @@ class DjvuGui:
         self._set_status(f"Параметры группы «{group.get('name', gid)}» сохранены", th.GREEN)
 
     def _selected_group_page_names(self) -> list[str]:
-        return [
-            self._group_page_labels[i]
-            for i in self.group_listbox.curselection()
-            if i < len(self._group_page_labels)
-        ]
+        selected = set(self.group_table.selection())
+        return [name for name in self._group_page_labels if name in selected]
 
     def _on_preview_page_combo_changed(self, value: str) -> None:
         if value in self.pages:
@@ -1534,7 +1601,7 @@ class DjvuGui:
             self._schedule_preview(40)
 
     def _step_page(self, delta: int) -> None:
-        names = list(self.pages.keys())
+        names = list(self._group_page_labels)
         if not names:
             return
         current = self.preview_page_var.get()
@@ -1545,19 +1612,20 @@ class DjvuGui:
         if 0 <= index < len(names):
             self._navigate_to_page(names[index], focus_list=True)
 
-    def _navigate_to_page(self, name: str, focus_list: bool = True) -> None:
+    def _navigate_to_page(
+        self, name: str, focus_list: bool = True, sync_selection: bool = True
+    ) -> None:
         """Показать страницу в предпросмотре и синхронизировать её строку в списке."""
-        names = list(self.pages.keys())
+        names = list(self._group_page_labels)
         if name not in self.pages:
             return
-        index = names.index(name)
-        if hasattr(self, "group_listbox"):
-            self.group_listbox.selection_clear(0, tk.END)
-            self.group_listbox.selection_set(index)
-            self.group_listbox.activate(index)
-            self.group_listbox.see(index)
+        if hasattr(self, "group_table") and name in names:
+            if sync_selection:
+                self.group_table.selection_set(name)
+            self.group_table.focus(name)
+            self.group_table.see(name)
             if focus_list and self.tabview.get().strip() == "Группы страниц":
-                self.group_listbox.focus_set()
+                self.group_table.focus_set()
         assigned_gid = self.page_groups.get(name)
         if assigned_gid not in self.groups:
             assigned_gid = "__base__"
@@ -1581,12 +1649,11 @@ class DjvuGui:
             th.CYAN,
         )
 
-    def _on_group_page_double_click(self, event: Any) -> str:
-        """Двойной клик показывает страницу в масштабе 1× и открывает её группу."""
-        index = self.group_listbox.nearest(event.y)
-        if 0 <= index < len(self._group_page_labels):
-            self._navigate_to_page(self._group_page_labels[index], focus_list=True)
-        return "break"
+    def _on_group_table_click(self, event: Any) -> None:
+        """Одиночный клик показывает страницу, сохраняя выбор нескольких строк."""
+        name = self.group_table.identify_row(event.y)
+        if name in self.pages:
+            self._navigate_to_page(name, focus_list=True, sync_selection=False)
 
     def _move_selected_to_target(self) -> None:
         names = self._selected_group_page_names()
